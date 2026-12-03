@@ -38,12 +38,24 @@ fn manifest() -> &'static Manifest {
         .get_or_init(|| serde_json::from_str(MODEL_MANIFEST).expect("models.json is valid JSON"))
 }
 
+/// Optional full-precision separation model from the same pinned VoxLock
+/// revision (hash matches `src/model/graph.rs::FP32_HASH`).
+pub const FP32_MODEL_NAME: &str = "chunk.onnx";
+const FP32_MODEL_PATH: &str = "onnx/chunk.onnx";
+pub const FP32_MODEL_BYTES: u64 = 87_391_085;
+const FP32_MODEL_SHA256: &str = "3c31444926cdf3d548935344e2f5f1c71538ded6c2c7d1bd22e2c2141ea0bc2a";
+
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub ready: bool,
     pub active: bool,
+    pub progress: f32,
     pub message: Option<String>,
     pub error: Option<String>,
+    pub fp32_ready: bool,
+    pub fp32_active: bool,
+    pub fp32_progress: f32,
+    pub fp32_error: Option<String>,
 }
 
 impl State {
@@ -51,10 +63,45 @@ impl State {
         Self {
             ready: required_models_present(folder),
             active: false,
+            progress: 0.,
             message: None,
             error: None,
+            fp32_ready: fp32_model_present(folder),
+            fp32_active: false,
+            fp32_progress: 0.,
+            fp32_error: None,
         }
     }
+}
+
+pub fn core_expected_bytes() -> u64 {
+    manifest().models.iter().map(|m| m.bytes).sum()
+}
+
+pub fn fp32_model_present(folder: &Path) -> bool {
+    ["chunk.onnx", "chunk_fp32.onnx"].iter().any(|name| {
+        folder
+            .join(name)
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 1_000_000)
+    })
+}
+
+pub fn total_installed_bytes(folder: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
+        })
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
 }
 
 pub fn required_models_present(folder: &Path) -> bool {
@@ -72,12 +119,14 @@ pub fn start(folder: PathBuf, state: Arc<Mutex<State>>) {
         let ready = required_models_present(&folder);
         if current.active || ready {
             current.ready = ready;
+            current.progress = if ready { 1. } else { 0. };
             current.error = None;
             current.message = None;
             return;
         }
         current.active = true;
         current.ready = false;
+        current.progress = 0.;
         current.error = None;
         current.message = Some(
             tr(
@@ -89,7 +138,8 @@ pub fn start(folder: PathBuf, state: Arc<Mutex<State>>) {
     }
 
     thread::spawn(move || {
-        let result = download_required(&folder, |index, file, bytes| {
+        let total_all = core_expected_bytes().max(1);
+        let result = download_required(&folder, |index, file, bytes, completed_before| {
             let models = &manifest().models;
             let total = models
                 .iter()
@@ -98,7 +148,10 @@ pub fn start(folder: PathBuf, state: Arc<Mutex<State>>) {
             let mb = bytes as f64 / 1_000_000.;
             let total_mb = total as f64 / 1_000_000.;
             let count = models.len();
-            state.lock().unwrap().message = Some(match language() {
+            let frac = ((completed_before + bytes) as f64 / total_all as f64).clamp(0., 1.) as f32;
+            let mut s = state.lock().unwrap();
+            s.progress = frac;
+            s.message = Some(match language() {
                 Language::En => {
                     format!(
                         "Downloading voice model {index}/{count}: {file} ({mb:.1} / {total_mb:.1} MB)"
@@ -114,6 +167,7 @@ pub fn start(folder: PathBuf, state: Arc<Mutex<State>>) {
         let mut current = state.lock().unwrap();
         current.active = false;
         current.ready = result.is_ok() && required_models_present(&folder);
+        current.progress = if current.ready { 1. } else { 0. };
         current.error = result.err().map(|error| format!("{error:#}"));
         current.message = if current.ready {
             Some(tr("Required voice models are ready.", "所需的语音模型已就绪。").to_owned())
@@ -123,7 +177,70 @@ pub fn start(folder: PathBuf, state: Arc<Mutex<State>>) {
     });
 }
 
-fn download_required(folder: &Path, mut progress: impl FnMut(usize, &str, u64)) -> Result<()> {
+pub fn start_fp32(folder: PathBuf, state: Arc<Mutex<State>>) {
+    {
+        let mut current = state.lock().unwrap();
+        let ready = fp32_model_present(&folder);
+        if current.fp32_active || ready {
+            current.fp32_ready = ready;
+            current.fp32_progress = if ready { 1. } else { 0. };
+            current.fp32_error = None;
+            return;
+        }
+        current.fp32_active = true;
+        current.fp32_ready = false;
+        current.fp32_progress = 0.;
+        current.fp32_error = None;
+    }
+
+    thread::spawn(move || {
+        let result = (|| -> Result<()> {
+            std::fs::create_dir_all(&folder).with_context(|| {
+                tr(
+                    "Could not create the models directory",
+                    "无法创建 models 目录",
+                )
+            })?;
+            let manifest = manifest();
+            let url = format!(
+                "https://huggingface.co/{}/resolve/{}/{}",
+                manifest.repository, manifest.revision, FP32_MODEL_PATH
+            );
+            let destination = folder.join(FP32_MODEL_NAME);
+            download_file(
+                &url,
+                &destination,
+                FP32_MODEL_SHA256,
+                FP32_MODEL_BYTES,
+                |bytes| {
+                    let frac = (bytes as f64 / FP32_MODEL_BYTES as f64).clamp(0., 1.) as f32;
+                    state.lock().unwrap().fp32_progress = frac;
+                },
+            )
+        })();
+        let mut current = state.lock().unwrap();
+        current.fp32_active = false;
+        current.fp32_ready = result.is_ok() && fp32_model_present(&folder);
+        current.fp32_progress = if current.fp32_ready { 1. } else { 0. };
+        current.fp32_error = result.err().map(|error| format!("{error:#}"));
+    });
+}
+
+pub fn remove_fp32(folder: &Path, state: &Arc<Mutex<State>>) -> Result<()> {
+    for name in ["chunk.onnx", "chunk_fp32.onnx"] {
+        let path = folder.join(name);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    let mut current = state.lock().unwrap();
+    current.fp32_ready = fp32_model_present(folder);
+    current.fp32_progress = 0.;
+    current.fp32_error = None;
+    Ok(())
+}
+
+fn download_required(folder: &Path, mut progress: impl FnMut(usize, &str, u64, u64)) -> Result<()> {
     std::fs::create_dir_all(folder).with_context(|| {
         tr(
             "Could not create the models directory",
@@ -131,22 +248,25 @@ fn download_required(folder: &Path, mut progress: impl FnMut(usize, &str, u64)) 
         )
     })?;
     let manifest = manifest();
+    let mut completed_before = 0u64;
     for (index, model) in manifest.models.iter().enumerate() {
         let destination = folder.join(&model.name);
         if destination
             .metadata()
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() == model.bytes)
         {
+            completed_before += model.bytes;
             continue;
         }
-        progress(index + 1, &model.name, 0);
+        progress(index + 1, &model.name, 0, completed_before);
         let url = format!(
             "https://huggingface.co/{}/resolve/{}/{}",
             manifest.repository, manifest.revision, model.path
         );
         download_file(&url, &destination, &model.sha256, model.bytes, |bytes| {
-            progress(index + 1, &model.name, bytes)
+            progress(index + 1, &model.name, bytes, completed_before)
         })?;
+        completed_before += model.bytes;
     }
     ensure!(
         required_models_present(folder),

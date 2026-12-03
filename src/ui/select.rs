@@ -1,11 +1,19 @@
-use super::theme::{BORDER, BORDER_STRONG, CARD, GREEN, GREEN_SOFT, INK, MUTED};
+use super::theme::{
+    BORDER_SUBTLE, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ON_SECONDARY_CONTAINER,
+    ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, OUTLINE_VARIANT, PRIMARY, SECONDARY_CONTAINER,
+    SURFACE_LOW, SURFACE_LOWEST, glyph, shadow_control, shadow_popover,
+};
 use super::{Beeswax, SELECT_MIC, SELECT_OUTPUT, SELECT_SPEAKER};
 use beeswax::i18n::pick;
-use gpui::{Context, KeyDownEvent, deferred, div, prelude::*, px, rgb};
+use gpui::{
+    Animation, AnimationExt as _, Context, KeyDownEvent, deferred, div, ease_out_quint, prelude::*,
+    px, rgb,
+};
+use std::time::Duration;
 
 impl Beeswax {
-    /// A device picker whose list is painted as an overlay, so opening it never moves
-    /// the surrounding controls.
+    /// A device picker whose list is painted as a deferred overlay with a subtle
+    /// pop-in transition so opening it never shifts surrounding Bento pods.
     pub(super) fn device_select(
         &self,
         kind: u8,
@@ -18,6 +26,7 @@ impl Beeswax {
         };
         let busy = self.job.is_some();
         let open = self.open_select == Some(kind) && !busy;
+        let select_epoch = self.select_epoch;
         let default_suffix = pick(self.lang, " (Default)", "（默认）");
         let label = devices
             .get(selected)
@@ -50,28 +59,43 @@ impl Beeswax {
                 );
                 div()
                     .id(("device-option", kind as usize * 1000 + index))
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_sm()
-                    .text_size(px(12.5))
-                    .text_color(rgb(if is_selected { GREEN } else { INK }))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .text_size(px(12.))
+                    .text_color(rgb(if is_selected {
+                        ON_SECONDARY_CONTAINER
+                    } else {
+                        ON_SURFACE
+                    }))
                     .font_weight(if is_selected {
-                        gpui::FontWeight::MEDIUM
+                        gpui::FontWeight::SEMIBOLD
                     } else {
                         gpui::FontWeight::NORMAL
                     })
                     .cursor_pointer()
-                    .bg(rgb(if is_selected { GREEN_SOFT } else { CARD }))
-                    .hover(|style| style.bg(rgb(0xeff3ec)))
+                    .bg(rgb(if is_selected {
+                        SECONDARY_CONTAINER
+                    } else {
+                        SURFACE_LOWEST
+                    }))
+                    .hover(|style| {
+                        style.bg(rgb(if is_selected {
+                            SECONDARY_CONTAINER
+                        } else {
+                            SURFACE_LOW
+                        }))
+                    })
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(
                         div()
                             .w(px(12.))
-                            .text_size(px(11.))
-                            .text_color(rgb(GREEN))
-                            .child(if is_selected { "✓" } else { "" }),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(is_selected, |el| el.child(glyph(ICON_CHECK, 11., PRIMARY))),
                     )
                     .child(div().flex_1().min_w(px(0.)).truncate().child(text))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -89,6 +113,9 @@ impl Beeswax {
                     }))
             })
             .collect::<Vec<_>>();
+
+        // Bottom routing strip pickers open upwards so they never clip off the window bottom.
+        let upwards = kind == SELECT_MIC || kind == SELECT_OUTPUT;
 
         div()
             .relative()
@@ -112,18 +139,14 @@ impl Beeswax {
                         match event.keystroke.key.as_str() {
                             "up" if count > 0 => {
                                 *selected = selected.saturating_sub(1);
-                                this.open_select = Some(kind);
+                                this.open_select_menu(kind);
                             }
                             "down" if count > 0 => {
                                 *selected = (*selected + 1).min(count - 1);
-                                this.open_select = Some(kind);
+                                this.open_select_menu(kind);
                             }
                             "enter" | "space" => {
-                                this.open_select = if this.open_select == Some(kind) {
-                                    None
-                                } else {
-                                    Some(kind)
-                                };
+                                this.toggle_select_menu(kind);
                             }
                             "escape" => {
                                 this.open_select = None;
@@ -133,74 +156,81 @@ impl Beeswax {
                         cx.stop_propagation();
                         cx.notify();
                     }))
-                    .h(px(38.))
-                    .px_3()
-                    .rounded_md()
+                    .h(px(34.))
+                    .px(px(12.))
+                    .rounded(px(10.))
                     .border_1()
-                    .border_color(rgb(if open { GREEN } else { BORDER_STRONG }))
-                    .bg(rgb(CARD))
+                    .border_color(rgb(if open { PRIMARY } else { OUTLINE_VARIANT }))
+                    .bg(rgb(SURFACE_LOWEST))
+                    .shadow(shadow_control())
                     .opacity(if busy { 0.55 } else { 1. })
                     .when(!busy, |el| {
                         el.cursor_pointer()
-                            .hover(|s| s.border_color(rgb(if open { GREEN } else { 0x9fb0a2 })))
+                            .hover(|s| s.border_color(rgb(if open { PRIMARY } else { OUTLINE })))
                     })
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .text_size(px(12.5))
-                            .text_color(rgb(INK))
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(ON_SURFACE))
                             .truncate()
                             .child(label),
                     )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgb(MUTED))
-                            .child(if open { "▴" } else { "▾" }),
-                    )
+                    .child(glyph(
+                        if open {
+                            ICON_CHEVRON_UP
+                        } else {
+                            ICON_CHEVRON_DOWN
+                        },
+                        10.,
+                        ON_SURFACE_VARIANT,
+                    ))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.job.is_none() {
                             this.select_focus[kind as usize].focus(window, cx);
-                            this.open_select = if this.open_select == Some(kind) {
-                                None
-                            } else {
-                                Some(kind)
-                            };
+                            this.toggle_select_menu(kind);
                         }
                         cx.notify();
                     })),
             )
             .when(open, |element| {
-                let upwards = kind == SELECT_SPEAKER;
-                element.child(
-                    deferred(
-                        div()
-                            .id(("device-options", kind as usize))
-                            .absolute()
-                            .when(upwards, |list| list.bottom_10())
-                            .when(!upwards, |list| list.top_10())
-                            .left_0()
-                            .right_0()
-                            .p_1()
-                            .max_h(px(220.))
-                            .overflow_y_scroll()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(CARD))
-                            .shadow_lg()
-                            .occlude()
-                            .flex()
-                            .flex_col()
-                            .children(options),
-                    )
-                    .with_priority(20),
-                )
+                let menu = div()
+                    .id(("device-options", kind as usize))
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .p(px(4.))
+                    .max_h(px(210.))
+                    .overflow_y_scroll()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .bg(rgb(SURFACE_LOWEST))
+                    .shadow(shadow_popover())
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(options)
+                    .with_animation(
+                        ("select-pop", select_epoch),
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        move |el, t| {
+                            let offset = px(30. + 8. * t);
+                            if upwards {
+                                el.bottom(offset).opacity(t)
+                            } else {
+                                el.top(offset).opacity(t)
+                            }
+                        },
+                    );
+                element.child(deferred(menu).with_priority(20))
             })
     }
 }

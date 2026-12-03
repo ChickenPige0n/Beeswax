@@ -13,7 +13,19 @@ pub fn preload_cuda_dylibs(_: &[std::path::PathBuf]) -> Vec<String> {
 }
 pub struct Extractor;
 impl Extractor {
-    pub fn new(_: &std::path::Path, _: &[f32], _: crate::Backend) -> anyhow::Result<Self> {
+    pub fn new(
+        folder: &std::path::Path,
+        sample: &[f32],
+        backend: crate::Backend,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_precision(folder, sample, backend, crate::Precision::Auto)
+    }
+    pub fn new_with_precision(
+        _: &std::path::Path,
+        _: &[f32],
+        _: crate::Backend,
+        _: crate::Precision,
+    ) -> anyhow::Result<Self> {
         anyhow::bail!(
             "{}",
             crate::i18n::tr(

@@ -1,18 +1,20 @@
 use crate::{
-    Backend,
+    Backend, Precision,
     dsp::{FFT, HOP, OverlapAdd},
 };
 use anyhow::{Context, Result, ensure};
 use ort::{
-    memory::Allocator,
+    memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType},
     session::{
         Session,
         builder::GraphOptimizationLevel,
         run_options::{HasSelectedOutputs, OutputSelector, RunOptions},
     },
-    value::{Tensor, TensorRef},
+    value::{Tensor, TensorRef, TensorValueType},
 };
 use std::path::Path;
+
+mod graph;
 
 const BLOCK_FRAMES: usize = 5;
 const BLOCK_WAV_LEN: usize = (BLOCK_FRAMES - 1) * HOP + FFT;
@@ -149,8 +151,10 @@ fn apply_backend(
                 // and TF32 keeps fp32 matmuls on the tensor cores.
                 builder = builder.with_execution_providers([CUDAExecutionProvider::default()
                     .with_conv_algorithm_search(CuDNNConvAlgorithmSearch::Heuristic)
+                    .with_prefer_nhwc(std::env::var("BEESWAX_CUDA_NHWC").as_deref() != Ok("0"))
                     .with_tf32(true)
-                    .build()])?;
+                    .build()
+                    .error_on_failure()])?;
             }
             #[cfg(not(feature = "cuda"))]
             {
@@ -224,23 +228,44 @@ fn first_line(error: &anyhow::Error) -> String {
     }
 }
 
-/// Pick the separation model for the chosen backend. int8 keeps the CPU real time;
-/// CUDA has the headroom for full precision, and only then do the LSTMs run on the GPU.
-fn chunk_model(folder: &Path, backend: Backend) -> (std::path::PathBuf, &'static str) {
-    let order: [(&str, &str); 4] = if backend == Backend::Cuda {
-        [
-            ("chunk_fp32.onnx", "fp32"),
-            ("chunk.onnx", "fp32"),
-            ("chunk_fp16.onnx", "fp16"),
-            ("chunk_int8.onnx", "int8"),
-        ]
-    } else {
-        [
+/// Pick the separation model for the chosen backend and precision preference.
+/// `int8` keeps the CPU real time; CUDA has the headroom for full precision,
+/// and only then do the LSTMs run on the GPU.
+fn chunk_model(
+    folder: &Path,
+    backend: Backend,
+    precision: Precision,
+) -> (std::path::PathBuf, &'static str) {
+    let order: [(&str, &str); 4] = match precision {
+        Precision::Int8 => [
             ("chunk_int8.onnx", "int8"),
             ("chunk_fp16.onnx", "fp16"),
             ("chunk_fp32.onnx", "fp32"),
             ("chunk.onnx", "fp32"),
-        ]
+        ],
+        Precision::Fp32 => [
+            ("chunk_fp32.onnx", "fp32"),
+            ("chunk.onnx", "fp32"),
+            ("chunk_fp16.onnx", "fp16"),
+            ("chunk_int8.onnx", "int8"),
+        ],
+        Precision::Auto => {
+            if backend == Backend::Cuda {
+                [
+                    ("chunk_fp32.onnx", "fp32"),
+                    ("chunk.onnx", "fp32"),
+                    ("chunk_fp16.onnx", "fp16"),
+                    ("chunk_int8.onnx", "int8"),
+                ]
+            } else {
+                [
+                    ("chunk_int8.onnx", "int8"),
+                    ("chunk_fp16.onnx", "fp16"),
+                    ("chunk_fp32.onnx", "fp32"),
+                    ("chunk.onnx", "fp32"),
+                ]
+            }
+        }
     };
     for (file, label) in order {
         let path = folder.join(file);
@@ -277,6 +302,27 @@ pub fn installed_models(folder: &Path) -> Vec<&'static str> {
 /// `ValueInfoProto` entries into `GraphProto.initializer` lets ORT fold all
 /// enrollment-only subgraphs once when the session opens.
 fn specialize_chunk_onnx(
+    model_bytes: &[u8],
+    backend: Backend,
+    mag_shape: &[i64],
+    mag_values: &[f32],
+    ctx_shape: &[i64],
+    ctx_values: &[f32],
+) -> Option<Vec<u8>> {
+    // Batch the pinned export's independent branches before ORT folds constant
+    // enrollment projections and packed weights. Unknown models keep their graph.
+    let batched = graph::batch_chunk(
+        model_bytes,
+        graph::Batching {
+            attention: std::env::var("BEESWAX_BATCH_ATTENTION").as_deref() != Ok("0"),
+            masks: (std::env::var("BEESWAX_BATCH_MASKS").as_deref() != Ok("0")).then_some(backend),
+        },
+    );
+    let model_bytes = batched.as_deref().unwrap_or(model_bytes);
+    embed_enrollment_onnx(model_bytes, mag_shape, mag_values, ctx_shape, ctx_values)
+}
+
+fn embed_enrollment_onnx(
     model_bytes: &[u8],
     mag_shape: &[i64],
     mag_values: &[f32],
@@ -479,19 +525,35 @@ pub struct Extractor {
     specialized: bool,
     mag: Option<Tensor<f32>>,
     context: Option<Tensor<f32>>,
-    run_options: RunOptions<HasSelectedOutputs>,
-    h: Vec<f32>,
-    c: Vec<f32>,
+    // Alternate output banks: a run must never overwrite its own h/c inputs.
+    // CUDA state stays in VRAM; only the small audio frame output returns to CPU.
+    run_options: [RunOptions<HasSelectedOutputs>; 2],
+    next_output: usize,
+    zero_state: Tensor<f32>,
+    h: Option<Tensor<f32>>,
+    c: Option<Tensor<f32>>,
     pending: Vec<f32>,
     tail: Vec<f32>,
     started: bool,
     skip: usize,
     ola: OverlapAdd,
+    // ORT tensors created with an allocator borrow its native pointer. Keep it
+    // alive until after every preallocated output and carried state is dropped.
+    _state_allocator: Allocator,
 }
 
 impl Extractor {
     pub fn new(folder: &Path, sample: &[f32], backend: Backend) -> Result<Self> {
-        Self::with_threads(folder, sample, backend, cpu_threads())
+        Self::new_with_precision(folder, sample, backend, Precision::Auto)
+    }
+
+    pub fn new_with_precision(
+        folder: &Path,
+        sample: &[f32],
+        backend: Backend,
+        precision: Precision,
+    ) -> Result<Self> {
+        Self::with_threads_and_precision(folder, sample, backend, cpu_threads(), precision)
     }
 
     /// Like [`Extractor::new`] but with an explicit CPU worker count. The
@@ -502,6 +564,16 @@ impl Extractor {
         sample: &[f32],
         backend: Backend,
         threads: usize,
+    ) -> Result<Self> {
+        Self::with_threads_and_precision(folder, sample, backend, threads, Precision::Auto)
+    }
+
+    pub fn with_threads_and_precision(
+        folder: &Path,
+        sample: &[f32],
+        backend: Backend,
+        threads: usize,
+        precision: Precision,
     ) -> Result<Self> {
         let threads = threads.max(1);
         let mut enroll = open_session(&folder.join("enroll.onnx"), Backend::Cpu, threads)?;
@@ -521,14 +593,20 @@ impl Extractor {
 
         // The GPU keeps fewer threads busy; the CPU uses most of the cores.
         let chunk_threads = if backend == Backend::Cuda { 2 } else { threads };
-        let (model, model_name) = chunk_model(folder, backend);
+        let (model, model_name) = chunk_model(folder, backend, precision);
         let raw_bytes = std::fs::read(&model).with_context(|| model_load_context(&model))?;
-        let specialized_bytes =
-            specialize_chunk_onnx(&raw_bytes, &mag_shape, &mag_values, &ctx_shape, &ctx_values);
+        let specialized_bytes = specialize_chunk_onnx(
+            &raw_bytes,
+            backend,
+            &mag_shape,
+            &mag_values,
+            &ctx_shape,
+            &ctx_values,
+        );
         let specialized = specialized_bytes.is_some();
         let model_bytes = specialized_bytes.as_deref().unwrap_or(&raw_bytes);
 
-        let (session, engine, note) = match open_chunk_session(
+        let requested = open_chunk_session(
             model_bytes,
             &model,
             backend,
@@ -536,27 +614,38 @@ impl Extractor {
             specialized,
             mag_frames,
             ctx_frames,
-        ) {
-            Ok(session) => (session, backend, None),
+        )
+        .and_then(|session| {
+            Self::finish(
+                session,
+                backend,
+                model_name,
+                None,
+                specialized,
+                &mag_shape,
+                &mag_values,
+                &ctx_shape,
+                &ctx_values,
+            )
+        });
+        match requested {
+            Ok(extractor) => Ok(extractor),
             Err(error) if backend == Backend::Cuda => {
-                let (cpu_model, cpu_name) = chunk_model(folder, Backend::Cpu);
-                let cpu_raw;
-                let cpu_spec;
-                let (cpu_bytes, cpu_specialized) = if cpu_model == model {
-                    (model_bytes, specialized)
-                } else {
-                    cpu_raw = std::fs::read(&cpu_model)
-                        .with_context(|| model_load_context(&cpu_model))?;
-                    cpu_spec = specialize_chunk_onnx(
-                        &cpu_raw,
-                        &mag_shape,
-                        &mag_values,
-                        &ctx_shape,
-                        &ctx_values,
-                    );
-                    let is_spec = cpu_spec.is_some();
-                    (cpu_spec.as_deref().unwrap_or(&cpu_raw), is_spec)
-                };
+                let (cpu_model, cpu_name) = chunk_model(folder, Backend::Cpu, precision);
+                // Rebuild for CPU even if it selected the same model: the
+                // grouped CPU mask projection differs from the CUDA layout.
+                let cpu_raw =
+                    std::fs::read(&cpu_model).with_context(|| model_load_context(&cpu_model))?;
+                let cpu_spec = specialize_chunk_onnx(
+                    &cpu_raw,
+                    Backend::Cpu,
+                    &mag_shape,
+                    &mag_values,
+                    &ctx_shape,
+                    &ctx_values,
+                );
+                let cpu_specialized = cpu_spec.is_some();
+                let cpu_bytes = cpu_spec.as_deref().unwrap_or(&cpu_raw);
                 let session = open_chunk_session(
                     cpu_bytes,
                     &cpu_model,
@@ -573,7 +662,7 @@ impl Extractor {
                     )
                 })?;
                 let reason = first_line(&error);
-                return Self::finish(
+                Self::finish(
                     session,
                     Backend::Cpu,
                     cpu_name,
@@ -588,25 +677,14 @@ impl Extractor {
                         }
                     }),
                     cpu_specialized,
-                    mag_shape,
-                    mag_values,
-                    ctx_shape,
-                    ctx_values,
-                );
+                    &mag_shape,
+                    &mag_values,
+                    &ctx_shape,
+                    &ctx_values,
+                )
             }
-            Err(error) => return Err(error),
-        };
-        Self::finish(
-            session,
-            engine,
-            model_name,
-            note,
-            specialized,
-            mag_shape,
-            mag_values,
-            ctx_shape,
-            ctx_values,
-        )
+            Err(error) => Err(error),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -616,10 +694,10 @@ impl Extractor {
         model_name: &'static str,
         note: Option<String>,
         specialized: bool,
-        mag_shape: Vec<i64>,
-        mag_values: Vec<f32>,
-        ctx_shape: Vec<i64>,
-        ctx_values: Vec<f32>,
+        mag_shape: &[i64],
+        mag_values: &[f32],
+        ctx_shape: &[i64],
+        ctx_values: &[f32],
     ) -> Result<Self> {
         ensure!(
             specialized || session.inputs.iter().any(|i| i.name == "context"),
@@ -630,21 +708,37 @@ impl Extractor {
             )
         );
         let allocator = Allocator::default();
-        let run_options = RunOptions::new()?.with_outputs(
-            OutputSelector::default()
-                .preallocate(
-                    "frames",
-                    Tensor::<f32>::new(&allocator, [1usize, BLOCK_FRAMES, FFT])?,
-                )
-                .preallocate("h_out", Tensor::<f32>::new(&allocator, STATE_SHAPE)?)
-                .preallocate("c_out", Tensor::<f32>::new(&allocator, STATE_SHAPE)?),
-        );
+        let state_allocator = if engine == Backend::Cuda {
+            Allocator::new(
+                &session,
+                MemoryInfo::new(
+                    AllocationDevice::CUDA,
+                    0,
+                    AllocatorType::Device,
+                    MemoryType::Default,
+                )?,
+            )?
+        } else {
+            Allocator::default()
+        };
+        let make_options = || -> Result<RunOptions<HasSelectedOutputs>> {
+            Ok(RunOptions::new()?.with_outputs(
+                OutputSelector::default()
+                    .preallocate(
+                        "frames",
+                        Tensor::<f32>::new(&allocator, [1usize, BLOCK_FRAMES, FFT])?,
+                    )
+                    .preallocate("h_out", Tensor::<f32>::new(&state_allocator, STATE_SHAPE)?)
+                    .preallocate("c_out", Tensor::<f32>::new(&state_allocator, STATE_SHAPE)?),
+            ))
+        };
+        let run_options = [make_options()?, make_options()?];
         let (mag, context) = if specialized {
             (None, None)
         } else {
             (
-                Some(Tensor::from_array((mag_shape, mag_values))?),
-                Some(Tensor::from_array((ctx_shape, ctx_values))?),
+                Some(Tensor::from_array((mag_shape, mag_values.to_vec()))?),
+                Some(Tensor::from_array((ctx_shape, ctx_values.to_vec()))?),
             )
         };
         Ok(Self {
@@ -656,13 +750,16 @@ impl Extractor {
             mag,
             context,
             run_options,
-            h: vec![0f32; STATE_LEN],
-            c: vec![0f32; STATE_LEN],
+            next_output: 0,
+            zero_state: Tensor::from_array((STATE_SHAPE, vec![0f32; STATE_LEN]))?,
+            h: None,
+            c: None,
             pending: Vec::with_capacity(BLOCK_WAV_LEN * 2),
             tail: vec![0f32; BLOCK_WAV_LEN],
             started: false,
             skip: 256,
             ola: OverlapAdd::new(),
+            _state_allocator: state_allocator,
         })
     }
 
@@ -670,8 +767,9 @@ impl Extractor {
     /// stale, but the pending samples and overlap-add history must keep their
     /// place so the 40 ms output cadence does not move.
     pub fn reset_state(&mut self) -> Result<()> {
-        self.h.fill(0.);
-        self.c.fill(0.);
+        self.h = None;
+        self.c = None;
+        self.next_output = 0;
         Ok(())
     }
 
@@ -731,12 +829,12 @@ impl Extractor {
                 &self.tail[..]
             };
             let wav = TensorRef::from_array_view(([1usize, BLOCK_WAV_LEN], wav_slice))?;
-            let h_in = TensorRef::from_array_view((STATE_SHAPE, self.h.as_slice()))?;
-            let c_in = TensorRef::from_array_view((STATE_SHAPE, self.c.as_slice()))?;
-            let out = if self.specialized {
+            let h = self.h.as_ref().unwrap_or(&self.zero_state);
+            let c = self.c.as_ref().unwrap_or(&self.zero_state);
+            let mut out = if self.specialized {
                 self.session.run_with_options(
-                    ort::inputs!["wav" => wav, "h" => h_in, "c" => c_in],
-                    &self.run_options,
+                    ort::inputs!["wav" => wav, "h" => h, "c" => c],
+                    &self.run_options[self.next_output],
                 )?
             } else {
                 let mag = self.mag.as_ref().expect("unspecialized mag");
@@ -746,10 +844,10 @@ impl Extractor {
                         "wav" => wav,
                         "enroll_mag" => mag,
                         "context" => ctx,
-                        "h" => h_in,
-                        "c" => c_in,
+                        "h" => h,
+                        "c" => c,
                     ],
-                    &self.run_options,
+                    &self.run_options[self.next_output],
                 )?
             };
             let (_, all_frames) = out["frames"].try_extract_tensor::<f32>()?;
@@ -765,10 +863,19 @@ impl Extractor {
             self.ola
                 .push_into(&all_frames[..count * FFT], &mut self.skip, result);
             if count == BLOCK_FRAMES {
-                let (_, values) = out["h_out"].try_extract_tensor::<f32>()?;
-                self.h.copy_from_slice(values);
-                let (_, values) = out["c_out"].try_extract_tensor::<f32>()?;
-                self.c.copy_from_slice(values);
+                self.h = Some(
+                    out.remove("h_out")
+                        .expect("h_out")
+                        .downcast::<TensorValueType<f32>>()?,
+                );
+                self.c = Some(
+                    out.remove("c_out")
+                        .expect("c_out")
+                        .downcast::<TensorValueType<f32>>()?,
+                );
+                // Partial, zero-padded tails must not advance recurrent state
+                // or switch banks: the next full block reuses the last h/c.
+                self.next_output ^= 1;
             }
             let consumed = count * HOP;
             let remaining = self.pending.len() - consumed;
@@ -812,8 +919,15 @@ mod tests {
     #[test]
     fn specialization_replaces_enrollment_inputs_with_initializers() {
         let raw = minimal_model(&["wav", "enroll_mag", "context", "h", "c"]);
-        let spec = specialize_chunk_onnx(&raw, &[1, 2, 3], &[1.0; 6], &[1, 2, 2], &[2.0; 4])
-            .expect("valid VoxLock graph should specialize");
+        let spec = specialize_chunk_onnx(
+            &raw,
+            Backend::Cpu,
+            &[1, 2, 3],
+            &[1.0; 6],
+            &[1, 2, 2],
+            &[2.0; 4],
+        )
+        .expect("valid VoxLock graph should specialize");
 
         let mut top = ProtoIter::new(&spec, 0, spec.len());
         let mut inputs = Vec::new();
@@ -843,9 +957,104 @@ mod tests {
 
         // Missing inputs or truncated bytes safely fall back to None.
         assert!(
-            specialize_chunk_onnx(&minimal_model(&["wav", "h", "c"]), &[1], &[0.], &[1], &[0.])
-                .is_none()
+            specialize_chunk_onnx(
+                &minimal_model(&["wav", "h", "c"]),
+                Backend::Cpu,
+                &[1],
+                &[0.],
+                &[1],
+                &[0.]
+            )
+            .is_none()
         );
-        assert!(specialize_chunk_onnx(&raw[..8], &[1], &[0.], &[1], &[0.]).is_none());
+        assert!(specialize_chunk_onnx(&raw[..8], Backend::Cpu, &[1], &[0.], &[1], &[0.]).is_none());
+    }
+
+    /// Uses the actual vendored models and DLL. Kept explicit so ordinary unit
+    /// tests also run on machines without downloaded inference assets.
+    #[test]
+    #[ignore = "requires vendored ONNX Runtime and models"]
+    fn batched_graph_preserves_streaming_inference() -> Result<()> {
+        crate::cpu::pin_to_performance_cores();
+        let root = std::env::current_dir()?;
+        crate::runtime::initialize(&root)?;
+        let folder = root.join("models");
+        let sample: Vec<f32> = (0..48_000)
+            .map(|i| (i as f32 * 0.086).sin() * 0.1 + (i as f32 * 0.137).sin() * 0.03)
+            .collect();
+        let mut enrollment = open_session(&folder.join("enroll.onnx"), Backend::Cpu, 2)?;
+        let input = TensorRef::from_array_view(([1usize, sample.len()], sample.as_slice()))?;
+        let outputs = enrollment.run(ort::inputs!["enroll" => input])?;
+        let (ms, mv) = outputs["enroll_mag"].try_extract_tensor::<f32>()?;
+        let (cs, cv) = outputs["context"].try_extract_tensor::<f32>()?;
+
+        let backend = if std::env::var("BENCH_BACKEND").as_deref() == Ok("cuda") {
+            Backend::Cuda
+        } else {
+            Backend::Cpu
+        };
+        let (path, label) = chunk_model(&folder, backend, Precision::Auto);
+        let raw = std::fs::read(&path)?;
+        let batched = graph::batch_chunk(
+            &raw,
+            graph::Batching {
+                attention: true,
+                masks: Some(backend),
+            },
+        )
+        .expect("expected the pinned model");
+        let make = |bytes: &[u8]| -> Result<Extractor> {
+            let bytes = embed_enrollment_onnx(bytes, ms, mv, cs, cv).unwrap();
+            let session = open_chunk_session(&bytes, &path, backend, 2, true, ms[2], cs[2])?;
+            Extractor::finish(session, backend, label, None, true, ms, mv, cs, cv)
+        };
+        let mut original = make(&raw)?;
+        let mut optimized = make(&batched)?;
+        let mut error = 0f64;
+        let mut signal = 0f64;
+        let mut count = 0;
+        for pass in 0..3 {
+            if pass == 1 {
+                original.reset_state()?;
+                optimized.reset_state()?;
+            } else if pass == 2 {
+                original.reset()?;
+                optimized.reset()?;
+            }
+            // Include partial final blocks, silence and state reset/resume.
+            for (index, chunk) in sample[..47_333].chunks(crate::dsp::CHUNK).enumerate() {
+                let quiet = vec![0.; chunk.len()];
+                let input = if (25..50).contains(&index) {
+                    &quiet
+                } else {
+                    chunk
+                };
+                let a = original.push(input)?;
+                let b = optimized.push(input)?;
+                ensure!(a.len() == b.len(), "streaming output cadence changed");
+                for (&a, &b) in a.iter().zip(&b) {
+                    ensure!(a.is_finite() && b.is_finite(), "non-finite output");
+                    error += (a as f64 - b as f64).powi(2);
+                    signal += (a as f64).powi(2);
+                    count += 1;
+                }
+                // Emulate the old CPU-copy state path independently of the new
+                // ping-pong buffers, including CUDA device/host transfers.
+                for state in [&mut original.h, &mut original.c].into_iter().flatten() {
+                    let cpu = state.to(AllocationDevice::CPU, 0)?;
+                    let (shape, values) = cpu.try_extract_tensor::<f32>()?;
+                    *state = Tensor::from_array((shape.to_vec(), values.to_vec()))?;
+                }
+                original.next_output = 0;
+            }
+        }
+        ensure!(count > 100_000 && signal > 0., "empty comparison");
+        let relative_rms = (error / signal).sqrt();
+        eprintln!("{backend} batched graph relative RMS error: {relative_rms:.8}");
+        ensure!(
+            relative_rms < 0.002,
+            "graph rewrite changed output: {relative_rms}"
+        );
+        Ok(())
     }
 }

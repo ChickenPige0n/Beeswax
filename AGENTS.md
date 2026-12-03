@@ -8,10 +8,11 @@ This document collects the architecture, audio pipeline internals, build/vendori
 
 - `src/main.rs` — Windows GUI entry point (`windows_subsystem = "windows"`), CLI diagnostic flags (`--devices`, `--test-mic`, `--providers`, `--self-test`, `--lang`), and GPUI window setup.
 - `src/i18n.rs` — Lightweight runtime localization (`Language::En`, `Language::ZhCn`), Windows UI language detection (`GetUserDefaultUILanguage`), and atomic language state shared with worker threads.
-- `src/ui/` — `gpui-fast` user interface (`mod.rs`, `sections.rs`, `select.rs`, `theme.rs`).
+- `src/ui/` — `gpui-fast` user interface (`mod.rs`, `studio.rs`, `settings.rs`, `select.rs`, `theme.rs`).
 - `src/audio.rs` — WASAPI/CPAL device enumeration, low-latency stream setup, lock-free `ringbuf` capture/playback queues, worker loop, adaptive output reserve, preview playback, and `ModelCache`.
 - `src/dsp.rs` — Precomputed polyphase windowed-sinc `Resampler` (64 taps, 4096 phases), 70 Hz Butterworth `HighPass`, squared-Hann `OverlapAdd`, silence `Gate`, and 3-second peak-energy enrollment extraction.
 - `src/model.rs` / `src/model_disabled.rs` — ONNX Runtime (`ort 2.0.0-rc.10`) enrollment and streaming separator, protobuf graph specialization (`specialize_chunk_onnx`), preallocated output tensors, and automatic CUDA-to-CPU fallback.
+- `src/model/graph.rs` — SHA-256-gated batching of the pinned models' attention and mask branches, with dead-branch removal before enrollment constant folding.
 - `src/runtime.rs` — `onnxruntime.dll` discovery and CUDA/cuDNN DLL path resolution (`BEESWAX_CUDA_DLLS`, `runtime/cuda-path.txt`, `runtime/cuda/`).
 - `src/cpu.rs` — Hybrid x86 CPU topology inspection and performance-core affinity pinning.
 - `src/profile.rs` — Atomic local persistence for `data/voice.json`, `data/enrollment.wav`, and `data/settings.json` (`backend`, `language`).
@@ -71,7 +72,9 @@ This uses `src/model_disabled.rs` and never substitutes raw unfiltered audio.
 - **Upstream weights**: VoxLock 1.1.1 reference pinned in `models.json` (`arbazsiddiqui/voxlock` revision `a50f4e1d109301d4b6f61dec57ebb1a61e7d8f03`, 1.1 ONNX interface).
 - **Inputs/State**: `enroll.onnx` maps 3 s (48,000 samples @ 16 kHz) to `enroll_mag` and `context`. Streaming `chunk*.onnx` consumes `wav` (`[1, 1024]`, 5 frames × 128 hop + 512 FFT) and recurrent `h`/`c` (`[6, 32, 256]`), returning `[1, 5, 512]` frames.
 - **Graph constant folding**: `specialize_chunk_onnx` rewrites `enroll_mag` and `context` from `GraphProto.input` into `GraphProto.initializer` in memory and overrides `S = 1024` before ORT `GraphOptimizationLevel::Level3`, allowing ORT to constant-fold all 32 cross-attention K/V projections once at session creation.
-- **Zero-allocation steady state**: Output tensors (`frames`, `h_out`, `c_out`) are preallocated on `RunOptions`, and DSP buffers are reused across 40 ms blocks.
+- **Batched attention**: The exact pinned int8 and fp32 exports run their 32 independent band attention paths as one batch of 64 band/head pairs. Shared Q/output projections and the separate enrollment K/V projections retain their weights and precision. Model hashes gate the rewrite; other exports use their original graph. Model files on disk are unchanged. Set `BEESWAX_BATCH_ATTENTION=0` to disable this rewrite for diagnostics.
+- **Batched mask projections**: The first two 1×1 mask convolutions run across all 32 bands in two grouped convolutions on CPU or two batched matrix multiplications on CUDA. Each band's weights, biases, and Tanh activations are retained; ORT packs the constant weights during session creation. Normalization and the final variable-width mask projections retain their original branches. Set `BEESWAX_BATCH_MASKS=0` to disable this rewrite. CUDA also prefers NHWC kernels; set `BEESWAX_CUDA_NHWC=0` to compare the default layout. CPU fallback rebuilds the graph for the CPU layout.
+- **Reusable state buffers**: Two preallocated `RunOptions` output banks alternate on complete blocks. `h_out`/`c_out` become the next inputs directly; CUDA state remains in VRAM, removing a 384 KiB download and upload per full block. Partial tails keep the prior state and output bank. Reset selects a persistent zero tensor, and DSP buffers are reused across 40 ms blocks. The CUDA allocator stays alive until all its tensors have been dropped.
 - **Session cache**: `ModelCache` retains healthy CPU `Extractor` instances across Stop/Start cycles (clearing only `h`/`c`, pending samples, and overlap-add state). CUDA sessions are dropped on Stop so idle VRAM is freed immediately.
 
 ### Silence Gate & Real-Time Safety
@@ -118,6 +121,9 @@ Reference timings for 3 s of audio on an RTX 3050 Laptop (4 GB) + i7-12700H:
 | `BEESWAX_MODELS` | Override path to the `models/` directory. |
 | `BEESWAX_DATA` | Override path to the `data/` directory (`voice.json`, `enrollment.wav`, `settings.json`). |
 | `BEESWAX_THREADS` | Override ONNX Runtime CPU intra-op thread count. |
+| `BEESWAX_BATCH_ATTENTION` | Set to `0` to disable the pinned-model attention rewrite for A/B diagnostics. |
+| `BEESWAX_BATCH_MASKS` | Set to `0` to disable the pinned-model mask projection rewrite for A/B diagnostics. |
+| `BEESWAX_CUDA_NHWC` | Set to `0` to disable the CUDA provider's NHWC layout preference for A/B diagnostics. |
 | `BEESWAX_CUDA_DLLS` | Semicolon-separated directories containing CUDA 12 / cuDNN 9 DLLs. |
 | `BEESWAX_LANG` | Override initial UI language (`en` or `zh-CN`). |
 | `BEESWAX_GITHUB_REPOSITORY` | `owner/repo` used for release update checks. |
@@ -146,6 +152,7 @@ python scripts/vendor.py check
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+cargo test --release --locked --lib batched_graph_preserves_streaming_inference -- --ignored --nocapture
 .\target\release\beeswax.exe --providers
 .\target\release\beeswax.exe --self-test
 ```
@@ -156,3 +163,7 @@ Optional benchmark (`src/bin/bench.rs`):
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-fixture.ps1
 cargo run --release --locked --bin beeswax-bench
 ```
+
+The explicit inference regression test requires the vendored DLL/models and compares the original graph with CPU-copied state against the batched attention/mask graph with reusable state buffers, including silence, partial tails, state reset, and full reset. Set `BENCH_BACKEND=cuda` to run the fp32 CUDA comparison when installed. CPU output is expected to match closely; CUDA is allowed a relative RMS difference below 0.2% because batching changes floating-point kernel ordering. The benchmark's mixed speech/silence quality averages all timed passes independently of which pass was fastest.
+
+Measured results and reproduction details: [Inference performance](docs/inference-performance.md).

@@ -35,19 +35,19 @@ Beeswax listens to your physical microphone, isolates **your enrolled voice** in
    Download `beeswax-windows-x64.zip` from [Releases](https://github.com/ChickenPige0n/Beeswax/releases/latest), extract the folder anywhere, and open **`beeswax.exe`**.
 
 3. **Record Your Voice (6 seconds)**  
-   Under **Target Voice Profile**, click **Record voice** and speak naturally by yourself for 6 seconds. Beeswax automatically keeps the clearest 3-second clip. Click **Play clip** to preview it.
+   In the **Target Voice** pod, click **Record Voice** and speak naturally by yourself for 6 seconds. Beeswax automatically keeps the clearest 3-second clip. Click **Play** to preview it.
 
 4. **Choose Audio Devices**  
-   Under **Audio Routing**, pick your **Physical microphone** on the left and **`CABLE Input (VB-Audio Virtual Cable)`** on the right (or choose headphones to monitor directly). Use **Test mic** to verify your input level.
+   In the bottom audio routing strip, pick your **Physical Mic** on the left and **`CABLE Input (VB-Audio Virtual Cable)`** under **Virtual Output** (or choose headphones to monitor directly). Click **Test Mic** to verify your input level.
 
 5. **Start Filtering**  
-   Click **Start filtering**, then set your microphone in Discord, Zoom, Teams, or OBS to **`CABLE Output (VB-Audio Virtual Cable)`**.
+   Click **Start Filtering**, then set your microphone in Discord, Zoom, Teams, or OBS to **`CABLE Output (VB-Audio Virtual Cable)`**.
 
 ---
 
 ## Tips & Troubleshooting
 
-- **Microphone meter is not moving**: Click **Test mic**. If Windows denies access (`0x80070005`), click **Windows mic privacy ↗** in the Audio Routing card and make sure both *Microphone access* and *Let desktop apps access your microphone* are enabled.
+- **Microphone meter is not moving**: Click **Test Mic**. If Windows denies access (`0x80070005`), open **Settings** and click **Mic Privacy ↗**, then make sure both *Microphone access* and *Let desktop apps access your microphone* are enabled.
 - **Echo or feedback**: Only select headphones (never open speakers) when monitoring directly, and keep Windows *"Listen to this device"* turned off.
 - **Best sound quality**: Speak at your normal call distance when recording your profile, and disable built-in Windows microphone "Audio Enhancements" if your voice sounds over-processed.
 

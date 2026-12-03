@@ -1,21 +1,25 @@
-mod sections;
 mod select;
+mod settings;
+mod studio;
 pub mod theme;
 
 use crate::{model_download, profile, updates};
 use beeswax::{
-    Backend,
-    audio::{self, Device, Job, Status},
+    Backend, Precision,
+    audio::{self, Device, Job, JobOptions, Status},
     i18n::{self, Language, pick},
     model,
 };
-use gpui::{Context, FocusHandle, FontFallbacks, MouseButton, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Animation, AnimationExt as _, Context, FocusHandle, FontFallbacks, KeyDownEvent, MouseButton,
+    Window, div, ease_out_quint, prelude::*, px, rgb,
+};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use theme::{BG, INK, waveform_peaks};
+use theme::{ON_SURFACE, SURFACE_LOWEST, waveform_peaks};
 
 /// The streaming model keeps about three 128-sample hops of lookahead (384 / 16000).
 pub(super) const MODEL_LOOKAHEAD_MS: f32 = 24.;
@@ -26,7 +30,16 @@ pub(super) const SELECT_MIC: u8 = 0;
 pub(super) const SELECT_OUTPUT: u8 = 1;
 pub(super) const SELECT_SPEAKER: u8 = 2;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Page {
+    Studio,
+    Settings,
+}
+
 pub struct Beeswax {
+    pub(super) page: Page,
+    pub(super) page_epoch: usize,
+    pub(super) select_epoch: usize,
     pub(super) inputs: Vec<Device>,
     pub(super) outputs: Vec<Device>,
     pub(super) input: usize,
@@ -40,15 +53,18 @@ pub struct Beeswax {
     pub(super) cache: Arc<audio::ModelCache>,
     pub(super) voice: Option<Vec<f32>>,
     pub(super) waveform: Vec<f32>,
-    pub(super) show_preview_picker: bool,
     pub(super) model_dir: PathBuf,
     pub(super) data_dir: PathBuf,
     pub(super) runtime_error: Option<String>,
     pub(super) backend: Backend,
+    pub(super) precision: Precision,
+    pub(super) buffer_ms: u32,
+    pub(super) silence_gate: bool,
+    pub(super) auto_start: bool,
     pub(super) lang: Language,
     pub(super) cuda: bool,
     pub(super) providers: String,
-    pub(super) models: String,
+    pub(super) installed_bytes: u64,
     pub(super) model_setup: Arc<Mutex<model_download::State>>,
     pub(super) update_state: Arc<Mutex<updates::State>>,
 }
@@ -66,17 +82,30 @@ impl Beeswax {
         let voice = profile::load(&data_dir);
         let message = Self::startup_message(lang, &data_dir, &voice);
         let cuda = runtime_error.is_none() && model::cuda_available();
-        let models = format_models(&model_dir, lang);
         let providers = format_providers(runtime_error.is_none(), lang);
         let backend = match profile::load_backend(&data_dir) {
             Some(Backend::Cuda) if cuda => Backend::Cuda,
             _ => Backend::Cpu,
         };
+        let has_fp32 = model_download::fp32_model_present(&model_dir);
+        let precision = match profile::load_precision(&data_dir) {
+            Some(Precision::Fp32) if has_fp32 => Precision::Fp32,
+            Some(Precision::Int8) => Precision::Int8,
+            _ if backend == Backend::Cuda && has_fp32 => Precision::Fp32,
+            _ => Precision::Int8,
+        };
+        let buffer_ms = profile::load_buffer_ms(&data_dir);
+        let silence_gate = profile::load_silence_gate(&data_dir);
+        let auto_start = profile::load_auto_start(&data_dir);
+        let installed_bytes = model_download::total_installed_bytes(&model_dir);
         let voice_opt = voice.ok();
         let waveform = voice_opt.as_deref().map(waveform_peaks).unwrap_or_default();
         let model_setup = Arc::new(Mutex::new(model_download::State::for_directory(&model_dir)));
         let update_state = Arc::new(Mutex::new(updates::State::default()));
         let mut app = Self {
+            page: Page::Studio,
+            page_epoch: 0,
+            select_epoch: 0,
             inputs: vec![],
             outputs: vec![],
             input: 0,
@@ -93,21 +122,34 @@ impl Beeswax {
             cache: Arc::new(audio::ModelCache::new()),
             voice: voice_opt,
             waveform,
-            show_preview_picker: false,
             model_dir,
             data_dir,
             runtime_error,
             backend,
+            precision,
+            buffer_ms,
+            silence_gate,
+            auto_start,
             lang,
             cuda,
             providers,
-            models,
+            installed_bytes,
             model_setup,
             update_state,
         };
         app.refresh();
         model_download::start(app.model_dir.clone(), app.model_setup.clone());
         updates::start(update_repository, app.update_state.clone());
+
+        if app.auto_start
+            && app.runtime_error.is_none()
+            && app.voice.is_some()
+            && !app.inputs.is_empty()
+            && !app.outputs.is_empty()
+            && app.model_setup.lock().unwrap().ready
+        {
+            app.begin(false, false);
+        }
 
         cx.spawn(async move |view, cx| {
             let mut last_snapshot = PollSnapshot::default();
@@ -118,12 +160,10 @@ impl Beeswax {
                 if view
                     .update(cx, |this, cx| {
                         let mut changed = false;
-                        if this.model_setup.lock().unwrap().ready {
-                            let updated = format_models(&this.model_dir, this.lang);
-                            if updated != this.models {
-                                this.models = updated;
-                                changed = true;
-                            }
+                        let bytes = model_download::total_installed_bytes(&this.model_dir);
+                        if bytes != this.installed_bytes {
+                            this.installed_bytes = bytes;
+                            changed = true;
                         }
                         if this.job.as_ref().is_some_and(Job::finished) {
                             this.job.take();
@@ -185,6 +225,40 @@ impl Beeswax {
         }
     }
 
+    pub(super) fn open_page(&mut self, page: Page) {
+        if self.page != page {
+            self.page = page;
+            self.page_epoch = self.page_epoch.wrapping_add(1);
+        }
+        self.open_select = None;
+    }
+
+    pub(super) fn open_select_menu(&mut self, kind: u8) {
+        if self.open_select != Some(kind) {
+            self.open_select = Some(kind);
+            self.select_epoch = self.select_epoch.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn toggle_select_menu(&mut self, kind: u8) {
+        if self.open_select == Some(kind) {
+            self.open_select = None;
+        } else {
+            self.open_select = Some(kind);
+            self.select_epoch = self.select_epoch.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn effective_precision_label(&self) -> &'static str {
+        let has_fp32 = self.model_setup.lock().unwrap().fp32_ready;
+        match self.precision {
+            Precision::Fp32 if has_fp32 => "fp32",
+            Precision::Int8 => "int8",
+            _ if self.backend == Backend::Cuda && has_fp32 => "fp32",
+            _ => "int8",
+        }
+    }
+
     pub(super) fn choose_language(&mut self, lang: Language) {
         if self.lang == lang {
             return;
@@ -192,7 +266,6 @@ impl Beeswax {
         self.lang = lang;
         i18n::set_language(lang);
         profile::save_language(&self.data_dir, lang);
-        self.models = format_models(&self.model_dir, lang);
         self.providers = format_providers(self.runtime_error.is_none(), lang);
         if self.job.is_none() && self.runtime_error.is_none() {
             let voice = profile::load(&self.data_dir);
@@ -334,7 +407,12 @@ impl Beeswax {
             .into(),
             ..Default::default()
         };
-        self.job = Some(Job::start(
+        let options = JobOptions {
+            precision: self.precision,
+            silence_gate: self.silence_gate,
+            reserve_ms: self.buffer_ms,
+        };
+        self.job = Some(Job::start_with_options(
             input.id.clone(),
             self.outputs.get(self.output).map(|d| d.id.clone()),
             self.model_dir.clone(),
@@ -342,6 +420,7 @@ impl Beeswax {
             self.status.clone(),
             monitor,
             self.backend,
+            options,
             self.cache.clone(),
         ));
         self.open_select = None;
@@ -349,6 +428,24 @@ impl Beeswax {
 
     pub(super) fn retry_model_download(&mut self) {
         model_download::start(self.model_dir.clone(), self.model_setup.clone());
+    }
+
+    pub(super) fn download_fp32_model(&mut self) {
+        model_download::start_fp32(self.model_dir.clone(), self.model_setup.clone());
+    }
+
+    pub(super) fn remove_fp32_model(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        if model_download::remove_fp32(&self.model_dir, &self.model_setup).is_ok() {
+            if self.precision == Precision::Fp32 {
+                self.precision = Precision::Int8;
+                profile::save_precision(&self.data_dir, Precision::Int8);
+            }
+            self.cache.clear();
+            self.installed_bytes = model_download::total_installed_bytes(&self.model_dir);
+        }
     }
 
     pub(super) fn preview(&mut self) {
@@ -388,7 +485,6 @@ impl Beeswax {
             Ok(()) => {
                 self.voice = None;
                 self.waveform.clear();
-                self.show_preview_picker = false;
                 self.cache.clear();
                 self.status.lock().unwrap().message =
                     pick(self.lang, "Voice profile removed.", "已清除声纹配置。").into();
@@ -421,71 +517,149 @@ impl Beeswax {
         }
         self.backend = backend;
         profile::save_backend(&self.data_dir, backend);
+        // Switching to CUDA automatically prefers fp32 if installed; CPU prefers int8.
+        let has_fp32 = self.model_setup.lock().unwrap().fp32_ready;
+        let recommended = if backend == Backend::Cuda && has_fp32 {
+            Precision::Fp32
+        } else {
+            Precision::Int8
+        };
+        self.precision = recommended;
+        profile::save_precision(&self.data_dir, recommended);
+        self.cache.clear();
+    }
+
+    pub(super) fn choose_precision(&mut self, precision: Precision) {
+        if self.job.is_some() {
+            return;
+        }
+        if precision == Precision::Fp32 && !self.model_setup.lock().unwrap().fp32_ready {
+            return;
+        }
+        self.precision = precision;
+        profile::save_precision(&self.data_dir, precision);
+        self.cache.clear();
+    }
+
+    pub(super) fn choose_buffer_ms(&mut self, buffer_ms: u32) {
+        if self.job.is_some() {
+            return;
+        }
+        self.buffer_ms = if buffer_ms <= 40 { 40 } else { 60 };
+        profile::save_buffer_ms(&self.data_dir, self.buffer_ms);
+    }
+
+    pub(super) fn toggle_silence_gate(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        self.silence_gate = !self.silence_gate;
+        profile::save_silence_gate(&self.data_dir, self.silence_gate);
+    }
+
+    pub(super) fn toggle_auto_start(&mut self) {
+        self.auto_start = !self.auto_start;
+        profile::save_auto_start(&self.data_dir, self.auto_start);
+    }
+
+    pub(super) fn reset_preferences(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        self.backend = Backend::Cpu;
+        self.precision = Precision::Int8;
+        self.buffer_ms = 60;
+        self.silence_gate = true;
+        self.auto_start = false;
+        self.cache.clear();
+        profile::reset_preferences(&self.data_dir, self.lang);
+        self.status.lock().unwrap().message = pick(
+            self.lang,
+            "Settings restored to defaults.",
+            "已恢复默认设置。",
+        )
+        .into();
+    }
+
+    pub(super) fn open_mic_privacy(&mut self) {
+        if let Err(e) = std::process::Command::new("explorer.exe")
+            .arg("ms-settings:privacy-microphone")
+            .spawn()
+        {
+            self.status.lock().unwrap().message = match self.lang {
+                Language::En => format!("Could not open microphone settings: {e}"),
+                Language::ZhCn => format!("无法打开麦克风隐私设置：{e}"),
+            };
+        }
     }
 }
 
 impl Render for Beeswax {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.status.lock().unwrap().clone();
         let model_setup = self.model_setup.lock().unwrap().clone();
         let update_state = self.update_state.lock().unwrap().clone();
         let busy = self.job.is_some();
         let can_start = model_setup.ready && self.runtime_error.is_none();
         let filtering = busy && !state.recording && !state.monitoring && !state.previewing;
-
-        let mic_select = self.device_select(SELECT_MIC, cx);
-        let output_select = self.device_select(SELECT_OUTPUT, cx);
-        let speaker_select = self.device_select(SELECT_SPEAKER, cx);
+        let maximized = window.is_maximized();
+        let page_epoch = self.page_epoch;
 
         let mut root = div()
             .id("app")
             .size_full()
-            .bg(rgb(BG))
-            .text_color(rgb(INK))
+            .bg(rgb(SURFACE_LOWEST))
+            .text_color(rgb(ON_SURFACE))
             .font_family(if self.lang.is_zh() {
                 "Microsoft YaHei UI"
             } else {
-                "Segoe UI"
+                "Inter"
             })
             .flex()
-            .flex_col();
+            .flex_col()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    if this.open_select.take().is_some() {
+                        cx.notify();
+                    } else if this.page == Page::Settings {
+                        this.open_page(Page::Studio);
+                        cx.notify();
+                    }
+                }
+            }));
         root.style().text.font_fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "Inter".to_owned(),
             "Segoe UI".to_owned(),
             "Microsoft YaHei UI".to_owned(),
             "Microsoft YaHei".to_owned(),
         ]));
-        root.child(self.render_header(&state, &update_state, busy, cx))
+
+        let body = match self.page {
+            Page::Studio => {
+                self.render_studio(&state, &model_setup, busy, can_start, filtering, cx)
+            }
+            Page::Settings => self.render_settings(&model_setup, &update_state, busy, cx),
+        };
+        let animated_body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(body)
+            .with_animation(
+                ("page-enter", page_epoch),
+                Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                |el, t| el.opacity(t).pt(px((1. - t) * 10.)),
+            );
+
+        root.child(self.render_header(&state, &update_state, busy, maximized, cx))
             .child(
-                div().id("main-scroll").flex_1().overflow_y_scroll().child(
-                    div()
-                        .w_full()
-                        .px_6()
-                        .py_4()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .child(
-                            div()
-                                .w_full()
-                                .max_w(px(680.))
-                                .flex()
-                                .flex_col()
-                                .gap_3p5()
-                                .child(self.render_telemetry_strip(&state, filtering))
-                                .child(self.render_voice_section(&state, busy, speaker_select, cx))
-                                .child(self.render_routing_section(
-                                    &state,
-                                    busy,
-                                    filtering,
-                                    mic_select,
-                                    output_select,
-                                    cx,
-                                ))
-                                .child(self.render_engine_section(&state, &model_setup, busy, cx)),
-                        ),
-                ),
+                div()
+                    .id("main-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(animated_body),
             )
-            .child(self.render_footer(&state, &model_setup, &update_state, busy, can_start, cx))
             .when(self.open_select.is_some(), |element| {
                 element.child(
                     div()
@@ -503,15 +677,6 @@ impl Render for Beeswax {
                         ),
                 )
             })
-    }
-}
-
-fn format_models(folder: &std::path::Path, lang: Language) -> String {
-    let list = model::installed_models(folder);
-    if list.is_empty() {
-        pick(lang, "none", "无").to_owned()
-    } else {
-        list.join(", ")
     }
 }
 
@@ -547,8 +712,13 @@ struct PollSnapshot {
     note: String,
     model_ready: bool,
     model_active: bool,
+    model_progress_q: i32,
     model_msg: Option<String>,
     model_err: Option<String>,
+    fp32_ready: bool,
+    fp32_active: bool,
+    fp32_progress_q: i32,
+    fp32_err: Option<String>,
     update_msg: Option<String>,
     update_ver: Option<String>,
 }
@@ -576,8 +746,13 @@ impl PollSnapshot {
             note: s.note.clone(),
             model_ready: m.ready,
             model_active: m.active,
+            model_progress_q: (m.progress * 100.) as i32,
             model_msg: m.message.clone(),
             model_err: m.error.clone(),
+            fp32_ready: m.fp32_ready,
+            fp32_active: m.fp32_active,
+            fp32_progress_q: (m.fp32_progress * 100.) as i32,
+            fp32_err: m.fp32_error.clone(),
             update_msg: u.message.clone(),
             update_ver: u.available.as_ref().map(|(v, _)| v.clone()),
         }

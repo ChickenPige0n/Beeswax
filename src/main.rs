@@ -197,15 +197,16 @@ fn main() -> anyhow::Result<()> {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, gpui::size(px(740.), px(780.)), cx);
+        let bounds = Bounds::centered(None, gpui::size(px(880.), px(500.)), cx);
         cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Beeswax".into()),
+                    appears_transparent: true,
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(gpui::size(px(580.), px(640.))),
+                window_min_size: Some(gpui::size(px(720.), px(440.))),
                 ..Default::default()
             },
             |_, cx| {

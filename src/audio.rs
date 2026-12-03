@@ -87,6 +87,23 @@ pub struct Status {
     pub note: String,
     pub enrollment: Option<Vec<f32>>,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct JobOptions {
+    pub precision: crate::Precision,
+    pub silence_gate: bool,
+    pub reserve_ms: u32,
+}
+
+impl Default for JobOptions {
+    fn default() -> Self {
+        Self {
+            precision: crate::Precision::Auto,
+            silence_gate: true,
+            reserve_ms: 60,
+        }
+    }
+}
+
 /// Keeps the loaded ONNX sessions between filtering jobs. A restart only has to
 /// clear the streaming state instead of parsing the model files again.
 pub struct ModelCache {
@@ -97,6 +114,7 @@ struct CachedModel {
     folder: PathBuf,
     sample: Vec<f32>,
     backend: crate::Backend,
+    precision: crate::Precision,
     extractor: Extractor,
 }
 
@@ -120,18 +138,29 @@ impl ModelCache {
         sample: &[f32],
         backend: crate::Backend,
     ) -> Result<Extractor> {
+        self.acquire_with_precision(folder, sample, backend, crate::Precision::Auto)
+    }
+
+    pub fn acquire_with_precision(
+        &self,
+        folder: &Path,
+        sample: &[f32],
+        backend: crate::Backend,
+        precision: crate::Precision,
+    ) -> Result<Extractor> {
         let cached = {
             let mut slot = self.slot.lock().unwrap();
             let matches = slot.as_ref().is_some_and(|cached| {
                 cached.folder.as_path() == folder
                     && cached.backend == backend
+                    && cached.precision == precision
                     && cached.sample.as_slice() == sample
             });
             if matches {
                 slot.take()
             } else {
-                // A different enrollment, backend, or model folder makes the
-                // cached sessions useless; drop them now rather than keep the
+                // A different enrollment, backend, precision, or model folder makes
+                // the cached sessions useless; drop them now rather than keep the
                 // memory until the next release.
                 *slot = None;
                 None
@@ -142,7 +171,7 @@ impl ModelCache {
                 cached.extractor.reset()?;
                 Ok(cached.extractor)
             }
-            None => Extractor::new(folder, sample, backend),
+            None => Extractor::new_with_precision(folder, sample, backend, precision),
         }
     }
 
@@ -155,6 +184,17 @@ impl ModelCache {
         backend: crate::Backend,
         extractor: Extractor,
     ) {
+        self.release_with_precision(folder, sample, backend, crate::Precision::Auto, extractor);
+    }
+
+    pub fn release_with_precision(
+        &self,
+        folder: &Path,
+        sample: &[f32],
+        backend: crate::Backend,
+        precision: crate::Precision,
+        extractor: Extractor,
+    ) {
         if extractor.engine() != crate::Backend::Cpu {
             return;
         }
@@ -162,6 +202,7 @@ impl ModelCache {
             folder: folder.to_path_buf(),
             sample: sample.to_vec(),
             backend,
+            precision,
             extractor,
         });
     }
@@ -194,13 +235,39 @@ impl Job {
         backend: crate::Backend,
         cache: Arc<ModelCache>,
     ) -> Self {
+        Self::start_with_options(
+            input,
+            output,
+            model_dir,
+            sample,
+            state,
+            monitor,
+            backend,
+            JobOptions::default(),
+            cache,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_options(
+        input: String,
+        output: Option<String>,
+        model_dir: PathBuf,
+        sample: Option<Vec<f32>>,
+        state: Arc<Mutex<Status>>,
+        monitor: bool,
+        backend: crate::Backend,
+        options: JobOptions,
+        cache: Arc<ModelCache>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = thread::spawn(move || {
             let recording = sample.is_none();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run(
-                    input, output, model_dir, sample, &flag, &state, monitor, backend, &cache,
+                    input, output, model_dir, sample, &flag, &state, monitor, backend, options,
+                    &cache,
                 )
             }))
             .unwrap_or_else(|_| {
@@ -240,10 +307,11 @@ impl Job {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = thread::spawn(move || {
-            let result = play_preview(&output, &sample, &flag);
+            let result = play_preview(&output, &sample, &flag, &state);
             let mut s = state.lock().unwrap();
             s.active = false;
             s.previewing = false;
+            s.progress = 0.;
             s.message = match result {
                 Ok(()) if flag.load(Ordering::Relaxed) => {
                     tr("Preview stopped.", "试听已停止。").into()
@@ -441,22 +509,28 @@ fn run(
     state: &Arc<Mutex<Status>>,
     monitor: bool,
     backend: crate::Backend,
+    options: JobOptions,
     cache: &ModelCache,
 ) -> Result<()> {
     let recording = sample.is_none();
     let mut model = match sample.as_ref() {
-        Some(sample) => Some(cache.acquire(&model_dir, sample, backend)?),
+        Some(sample) => {
+            Some(cache.acquire_with_precision(&model_dir, sample, backend, options.precision)?)
+        }
         None => None,
     };
-    let result = run_stream(input, output, recording, &mut model, stop, state, monitor);
+    let result = run_stream(
+        input, output, recording, &mut model, stop, state, monitor, options,
+    );
     if result.is_ok()
         && let (Some(sample), Some(extractor)) = (sample.as_ref(), model.take())
     {
-        cache.release(&model_dir, sample, backend, extractor);
+        cache.release_with_precision(&model_dir, sample, backend, options.precision, extractor);
     }
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_stream(
     input: String,
     output: Option<String>,
@@ -465,6 +539,7 @@ fn run_stream(
     stop: &Arc<AtomicBool>,
     state: &Arc<Mutex<Status>>,
     monitor: bool,
+    options: JobOptions,
 ) -> Result<()> {
     let host = cpal::default_host();
     let device = host.device_by_id(&input.parse()?).with_context(|| {
@@ -527,8 +602,8 @@ fn run_stream(
     let mut output_resampler = None;
     let mut output_rate = 0u32;
     let mut output_device_ms = 0f32;
-    // Start with one 40 ms block of slack plus jitter room. Underruns raise it.
-    let mut reserve_ms = 60u32;
+    // Start with the configured output reserve (40 or 60 ms). Underruns raise it.
+    let mut reserve_ms = options.reserve_ms.clamp(40, 160);
     let misses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     if !recording {
         let output_id =
@@ -578,7 +653,7 @@ fn run_stream(
     }
     let mut resampler = Resampler::new(rate, RATE as u32);
     let mut high_pass = dsp::HighPass::new(RATE as f32, 70.);
-    let mut gate = dsp::Gate::new(true);
+    let mut gate = dsp::Gate::new(options.silence_gate);
     let mut pending = Vec::with_capacity(CHUNK * 2);
     let mut mono = Vec::with_capacity(2048);
     let mut filtered = Vec::with_capacity(CHUNK);
@@ -792,7 +867,12 @@ fn audio_error(error: &str) -> String {
     }
 }
 
-fn play_preview(output: &str, sample: &[f32], stop: &Arc<AtomicBool>) -> Result<()> {
+fn play_preview(
+    output: &str,
+    sample: &[f32],
+    stop: &Arc<AtomicBool>,
+    state: &Arc<Mutex<Status>>,
+) -> Result<()> {
     let host = cpal::default_host();
     let device = host
         .device_by_id(&output.parse()?)
@@ -844,13 +924,15 @@ fn play_preview(output: &str, sample: &[f32], stop: &Arc<AtomicBool>) -> Result<
     };
     stream.play()?;
     let start = Instant::now();
+    let total_secs = duration.as_secs_f32().max(0.1);
     while start.elapsed() < duration + Duration::from_millis(200) && !stop.load(Ordering::Relaxed) {
         ensure!(
             !fault.load(Ordering::Relaxed),
             "{}",
             tr("Preview device failed", "试听设备发生错误")
         );
-        thread::sleep(Duration::from_millis(10));
+        state.lock().unwrap().progress = (start.elapsed().as_secs_f32() / total_secs).clamp(0., 1.);
+        thread::sleep(Duration::from_millis(20));
     }
     Ok(())
 }

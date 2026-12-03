@@ -48,6 +48,8 @@ jobs:
         run: cargo test --locked
       - name: Build release binary
         run: cargo build --release --locked
+      - name: Verify optimized streaming inference against the original graph
+        run: cargo test --release --locked --lib batched_graph_preserves_streaming_inference -- --ignored --nocapture
       - name: Smoke-test the vendored runtime and models
         run: |
           .\target\release\beeswax.exe --providers

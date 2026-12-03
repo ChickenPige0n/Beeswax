@@ -58,6 +58,14 @@ struct StoredSettings {
     backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    precision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    buffer_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    silence_gate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_start: Option<bool>,
 }
 
 fn read_settings(dir: &Path) -> StoredSettings {
@@ -95,6 +103,71 @@ pub fn save_backend(dir: &Path, backend: beeswax::Backend) {
         }
         .to_owned(),
     );
+    write_settings(dir, &settings);
+}
+
+/// The preferred model precision from the last session, if any.
+pub fn load_precision(dir: &Path) -> Option<beeswax::Precision> {
+    match read_settings(dir).precision.as_deref()? {
+        "int8" => Some(beeswax::Precision::Int8),
+        "fp32" => Some(beeswax::Precision::Fp32),
+        "auto" => Some(beeswax::Precision::Auto),
+        _ => None,
+    }
+}
+
+pub fn save_precision(dir: &Path, precision: beeswax::Precision) {
+    let mut settings = read_settings(dir);
+    settings.precision = Some(precision.label().to_owned());
+    write_settings(dir, &settings);
+}
+
+/// Initial adaptive output reserve in milliseconds (40 or 60).
+pub fn load_buffer_ms(dir: &Path) -> u32 {
+    match read_settings(dir).buffer_ms {
+        Some(40) => 40,
+        _ => 60,
+    }
+}
+
+pub fn save_buffer_ms(dir: &Path, buffer_ms: u32) {
+    let mut settings = read_settings(dir);
+    settings.buffer_ms = Some(if buffer_ms <= 40 { 40 } else { 60 });
+    write_settings(dir, &settings);
+}
+
+/// Whether the silence gate skips inference during silence (default true).
+pub fn load_silence_gate(dir: &Path) -> bool {
+    read_settings(dir).silence_gate.unwrap_or(true)
+}
+
+pub fn save_silence_gate(dir: &Path, enabled: bool) {
+    let mut settings = read_settings(dir);
+    settings.silence_gate = Some(enabled);
+    write_settings(dir, &settings);
+}
+
+/// Whether filtering starts automatically on launch when voice & models are ready.
+pub fn load_auto_start(dir: &Path) -> bool {
+    read_settings(dir).auto_start.unwrap_or(false)
+}
+
+pub fn save_auto_start(dir: &Path, enabled: bool) {
+    let mut settings = read_settings(dir);
+    settings.auto_start = Some(enabled);
+    write_settings(dir, &settings);
+}
+
+/// Restore inference and preference settings to defaults while preserving the current language.
+pub fn reset_preferences(dir: &Path, language: Language) {
+    let settings = StoredSettings {
+        backend: Some("cpu".to_owned()),
+        language: Some(language.code().to_owned()),
+        precision: Some("int8".to_owned()),
+        buffer_ms: Some(60),
+        silence_gate: Some(true),
+        auto_start: Some(false),
+    };
     write_settings(dir, &settings);
 }
 
@@ -160,6 +233,21 @@ mod tests {
         save_backend(&dir, beeswax::Backend::Cpu);
         assert_eq!(load_backend(&dir), Some(beeswax::Backend::Cpu));
         assert_eq!(load_language(&dir), Some(Language::ZhCn));
+        save_precision(&dir, beeswax::Precision::Fp32);
+        save_buffer_ms(&dir, 40);
+        save_silence_gate(&dir, false);
+        save_auto_start(&dir, true);
+        assert_eq!(load_precision(&dir), Some(beeswax::Precision::Fp32));
+        assert_eq!(load_buffer_ms(&dir), 40);
+        assert!(!load_silence_gate(&dir));
+        assert!(load_auto_start(&dir));
+        reset_preferences(&dir, Language::ZhCn);
+        assert_eq!(load_backend(&dir), Some(beeswax::Backend::Cpu));
+        assert_eq!(load_language(&dir), Some(Language::ZhCn));
+        assert_eq!(load_precision(&dir), Some(beeswax::Precision::Int8));
+        assert_eq!(load_buffer_ms(&dir), 60);
+        assert!(load_silence_gate(&dir));
+        assert!(!load_auto_start(&dir));
         let _ = std::fs::remove_file(dir.join("settings.json"));
         let _ = std::fs::remove_dir(dir);
     }

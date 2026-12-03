@@ -481,8 +481,10 @@ fn measure_mixed(
     Ok(Mixed {
         cpu_ms: best.0,
         wall_ms: best.1,
-        si_sdr_db: best.2,
-        in_sdr_db: best.3,
+        // Quality must not depend on which pass happened to use less CPU time.
+        // Average the same timed passes on every run, independently of timing.
+        si_sdr_db: measured.iter().map(|pass| pass.2).sum::<f64>() / measured.len() as f64,
+        in_sdr_db: measured.iter().map(|pass| pass.3).sum::<f64>() / measured.len() as f64,
     })
 }
 
