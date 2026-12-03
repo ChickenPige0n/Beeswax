@@ -45,7 +45,7 @@ models/chunk_int8.onnx
 
 Useful commands:
 - `python scripts/vendor.py check` — Verify `runtime/` and `models/` checksums without downloading.
-- `python scripts/vendor.py package` — Assemble `target/beeswax-windows-x64.zip` (`beeswax.exe`, `runtime/onnxruntime.dll`, `models/*.onnx`, `models.json`, `README.md`, `LICENSE`).
+- `python scripts/vendor.py package` — Assemble `target/beeswax-windows-x64.zip` (`beeswax.exe`, `runtime/onnxruntime.dll`, `models/*.onnx`, `models.json`, `README.md`, `README.zh-CN.md`, `LICENSE`).
 - `python scripts/vendor.py runtime --force` — Restore the pinned CPU `onnxruntime.dll` over a manually installed CUDA runtime.
 
 Release CI (`.github/workflows/ci.yml`) caches `runtime/` and `models/` keyed by `models.json` and `scripts/vendor.py`, runs formatting/lint/tests/smoke-tests, verifies that `vX.Y.Z` tags match `Cargo.toml`, and publishes `beeswax-windows-x64.zip`.

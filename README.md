@@ -8,9 +8,13 @@
   <strong>Local target-speaker virtual microphone for Windows</strong><br/>
   Keep only <em>your</em> voice on calls and recordings — 100% offline, with no cloud uploads.
 </p>
+
 <p align="center">
-  <img src="assets/screenshot.png" width="48%" alt="Beeswax English UI" />
-  <img src="assets/screenshot-zh.png" width="48%" alt="Beeswax Chinese UI" />
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
+  <img src="assets/screenshot.png" width="820" alt="Beeswax English UI" />
 </p>
 
 ---

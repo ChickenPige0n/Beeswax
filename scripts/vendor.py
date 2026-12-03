@@ -209,6 +209,7 @@ def package(binary: Path, output: Path) -> None:
         (binary, "beeswax.exe", zipfile.ZIP_DEFLATED),
         (ROOT / "LICENSE", "LICENSE", zipfile.ZIP_DEFLATED),
         (ROOT / "README.md", "README.md", zipfile.ZIP_DEFLATED),
+        (ROOT / "README.zh-CN.md", "README.zh-CN.md", zipfile.ZIP_DEFLATED),
         (MANIFEST_PATH, "models.json", zipfile.ZIP_DEFLATED),
         (ORT_DLL, "runtime/onnxruntime.dll", zipfile.ZIP_STORED),
     ]
