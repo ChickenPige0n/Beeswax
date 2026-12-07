@@ -2,8 +2,8 @@
 //!
 //! The graph batches enrollment projections and frequency-band attention, fixes
 //! the recurrent state shapes, and combines complex masking and inverse STFT.
-//! CPU int8 keeps the exported subband normalization and quantizes the second
-//! mask projection. Diagnostic switches can independently select attention or
+//! CPU int8 keeps the exported recurrent inputs and uses VNNI for the second
+//! mask projection when available. Diagnostic switches can independently select attention or
 //! mask batching.
 
 use super::{ProtoIter, WireSpan, encode_initializer_f32, first_bytes_field, push_varint};
@@ -204,21 +204,47 @@ fn rewrite_full_graph(
         initializers: init_payloads,
     };
     let mut b = GraphBuilder::new(OPT_PREFIX);
-    // Preserve subband rounding before the dynamically quantized CPU LSTMs.
-    let collapse_front = !int8 || backend == Backend::Cuda;
-    let (real, imag, bands) = subbands(&mut b, &source, mag_shape, mag_values, collapse_front)?;
-    let fused = speaker_attention(&mut b, &source, &bands, ctx_shape, ctx_values, int8)?;
-    let separated = separator(&mut b, &source, fused, int8)?;
-    let quantize_masks = int8
-        && backend == Backend::Cpu
-        && std::env::var("BEESWAX_QUANTIZE_MASKS").as_deref() != Ok("0");
-    mask_frames(&mut b, &source, &separated, &real, &imag, quantize_masks)?;
-
-    let prefix_end = if collapse_front {
-        nodes.iter().position(|n| n.name == b"/stft/Conv")? + 1
+    let cpu_int8 = int8 && backend == Backend::Cpu;
+    let (separated, real, imag, prefix_end) = if cpu_int8 {
+        // Dynamic activation quantization amplifies small upstream rounding differences.
+        // Preserve the export through the last recurrent layer on every CPU kernel.
+        for (name, shape, values) in [
+            ("context", ctx_shape, ctx_values),
+            ("enroll_mag", mag_shape, mag_values),
+        ] {
+            let mut encoded = Vec::new();
+            encode_initializer_f32(&mut encoded, name, shape, values);
+            b.inits.push((name.to_owned(), encoded));
+        }
+        let bands = b.node(
+            "Transpose",
+            &["/Reshape_31_output_0"],
+            "mask_bands",
+            &[ints("perm", &[0, 3, 1, 2])],
+        );
+        let separated = b.reshape(&bands, "separated", &[FRAMES, 32, 128]);
+        (
+            separated,
+            "/stft/Slice_output_0".to_owned(),
+            "/stft/Slice_1_output_0".to_owned(),
+            nodes.iter().position(|n| n.name == b"/Reshape_31")? + 1,
+        )
     } else {
-        nodes.iter().position(|n| n.name == b"/attenFuse/Concat")?
+        let (real, imag, bands) = subbands(&mut b, &source, mag_shape, mag_values)?;
+        let fused = speaker_attention(&mut b, &source, &bands, ctx_shape, ctx_values, int8)?;
+        let separated = separator(&mut b, &source, fused, int8)?;
+        (
+            separated,
+            real,
+            imag,
+            nodes.iter().position(|n| n.name == b"/stft/Conv")? + 1,
+        )
     };
+    // Full-range int8 dot products require a non-saturating accumulator.
+    let quantize_masks = cpu_int8
+        && std::env::var("BEESWAX_QUANTIZE_MASKS").as_deref() != Ok("0")
+        && int8_dot_product();
+    mask_frames(&mut b, &source, &separated, &real, &imag, quantize_masks)?;
     let parsed_new = parse_nodes(&b.nodes)?;
     let mut all_nodes: Vec<Node<'_>> = Vec::with_capacity(prefix_end + parsed_new.len());
     all_nodes.extend(nodes.into_iter().take(prefix_end));
@@ -411,213 +437,204 @@ fn speaker_attention(
     Some(fused)
 }
 
+fn int8_dot_product() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let avx_vnni = std::is_x86_feature_detected!("avxvnni");
+        let avx512_vnni = std::is_x86_feature_detected!("avx512vnni");
+        avx_vnni || avx512_vnni
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 fn subbands(
     b: &mut GraphBuilder,
     source: &SourceGraph<'_>,
     mag_shape: &[i64],
     mag_values: &[f32],
-    collapse_front: bool,
 ) -> Option<(String, String, String)> {
     let f32_eps = float_attr("epsilon", f32::EPSILON);
     let ax1 = b.const_i64("ax1", &[1]);
-    let (sr_3d, si_3d, sb) = if collapse_front {
-        // Precompute normalized enrollment magnitude [1, 257, Fe] and transpose [1, Fe, 257].
-        let fe = usize::try_from(mag_shape[2]).ok()?;
-        if mag_values.len() != 257 * fe {
-            return None;
-        }
-        let mut em_div = vec![0f32; 257 * fe];
-        let mut em_div_t = vec![0f32; fe * 257];
-        for t in 0..fe {
-            let mut sq = 0f64;
-            for f in 0..257 {
-                let v = mag_values[f * fe + t] as f64;
-                sq += v * v;
-            }
-            let inv = 1.0 / sq.sqrt().max(1e-12);
-            for f in 0..257 {
-                let v = (mag_values[f * fe + t] as f64 * inv) as f32;
-                em_div[f * fe + t] = v;
-                em_div_t[t * 257 + f] = v;
-            }
-        }
-        let em_div_name = b.const_f32("em_div", &[1, 257, fe as i64], &em_div);
-        let em_div_t_name = b.const_f32("em_div_t", &[1, fe as i64, 257], &em_div_t);
 
-        let stft_ri = b.multi_node(
-            "Split",
-            &["/stft/Conv_output_0"],
-            &["stft_r", "stft_i"],
-            "stft_split",
-            &[int("axis", 1)],
-            "",
-        );
-        let sr_3d = stft_ri[0].clone();
-        let si_3d = stft_ri[1].clone();
-        let sr_sq = b.node("Mul", &[&sr_3d, &sr_3d], "sr_sq", &[]);
-        let si_sq = b.node("Mul", &[&si_3d, &si_3d], "si_sq", &[]);
-        let mag_sq = b.node("Add", &[&sr_sq, &si_sq], "mag_sq", &[]);
-        let mag = b.node("Sqrt", &[&mag_sq], "mag", &[]);
-        let mag_l2 = b.node(
-            "ReduceL2",
-            &[&mag],
-            "mag_l2",
-            &[ints("axes", &[1]), int("keepdims", 1)],
-        );
-        let eps12 = b.const_f32("eps12", &[], &[1e-12]);
-        let mag_clip = b.node("Max", &[&mag_l2, &eps12], "mag_clip", &[]);
-        let mag_norm = b.node("Div", &[&mag, &mag_clip], "mag_norm", &[]);
-        let mag_norm_t = b.node(
-            "Transpose",
-            &[&mag_norm],
-            "mag_norm_t",
-            &[ints("perm", &[0, 2, 1])],
-        );
-        let em_sim = b.node("MatMul", &[&mag_norm_t, &em_div_name], "em_sim", &[]);
-        let em_sm = b.node("Softmax", &[&em_sim], "em_sm", &[int("axis", -1)]);
-        let em_att = b.node("MatMul", &[&em_sm, &em_div_t_name], "em_att", &[]);
-        let em_att_t = b.node(
-            "Transpose",
-            &[&em_att],
-            "em_att_t",
-            &[ints("perm", &[0, 2, 1])],
-        );
-        let em_l2 = b.node(
-            "ReduceL2",
-            &[&em_att_t],
-            "em_l2",
-            &[ints("axes", &[1]), int("keepdims", 1)],
-        );
-        let em_unit = b.node("Div", &[&em_att_t, &em_l2], "em_unit", &[]);
-        let em_mul1 = b.node("Mul", &[&mag, &em_unit], "em_mul1", &[]);
-        let em_sum = b.node(
-            "ReduceSum",
-            &[&em_mul1, &ax1],
-            "em_sum",
-            &[int("keepdims", 1)],
-        );
-        let em_feat = b.node("Mul", &[&em_sum, &em_unit], "em_feat", &[]);
-        let sb_in = b.node(
-            "Concat",
-            &[&sr_3d, &si_3d, &em_feat],
-            "sb_in3d",
-            &[int("axis", 0)],
-        );
+    // Precompute normalized enrollment magnitude [1, 257, Fe] and transpose [1, Fe, 257].
+    let fe = usize::try_from(mag_shape[2]).ok()?;
+    if mag_values.len() != 257 * fe {
+        return None;
+    }
+    let mut em_div = vec![0f32; 257 * fe];
+    let mut em_div_t = vec![0f32; fe * 257];
+    for t in 0..fe {
+        let mut sq = 0f64;
+        for f in 0..257 {
+            let v = mag_values[f * fe + t] as f64;
+            sq += v * v;
+        }
+        let inv = 1.0 / sq.sqrt().max(1e-12);
+        for f in 0..257 {
+            let v = (mag_values[f * fe + t] as f64 * inv) as f32;
+            em_div[f * fe + t] = v;
+            em_div_t[t * 257 + f] = v;
+        }
+    }
+    let em_div_name = b.const_f32("em_div", &[1, 257, fe as i64], &em_div);
+    let em_div_t_name = b.const_f32("em_div_t", &[1, fe as i64, 257], &em_div_t);
 
-        let mut sb_parts = Vec::with_capacity(BAND_GROUPS.len());
-        let mut f_cursor = 0i64;
-        for &(start, count, fg) in &BAND_GROUPS {
-            let f_end = f_cursor + (count * fg) as i64;
-            let cs = b.const_i64(&format!("sb_fs_{start}"), &[f_cursor]);
-            let ce = b.const_i64(&format!("sb_fe_{start}"), &[f_end]);
-            f_cursor = f_end;
-            let sl = b.node(
-                "Slice",
-                &[&sb_in, &cs, &ce, &ax1],
-                &format!("sb_slice_{start}"),
-                &[],
+    let stft_ri = b.multi_node(
+        "Split",
+        &["/stft/Conv_output_0"],
+        &["stft_r", "stft_i"],
+        "stft_split",
+        &[int("axis", 1)],
+        "",
+    );
+    let sr_3d = stft_ri[0].clone();
+    let si_3d = stft_ri[1].clone();
+    let sr_sq = b.node("Mul", &[&sr_3d, &sr_3d], "sr_sq", &[]);
+    let si_sq = b.node("Mul", &[&si_3d, &si_3d], "si_sq", &[]);
+    let mag_sq = b.node("Add", &[&sr_sq, &si_sq], "mag_sq", &[]);
+    let mag = b.node("Sqrt", &[&mag_sq], "mag", &[]);
+    let mag_l2 = b.node(
+        "ReduceL2",
+        &[&mag],
+        "mag_l2",
+        &[ints("axes", &[1]), int("keepdims", 1)],
+    );
+    let eps12 = b.const_f32("eps12", &[], &[1e-12]);
+    let mag_clip = b.node("Max", &[&mag_l2, &eps12], "mag_clip", &[]);
+    let mag_norm = b.node("Div", &[&mag, &mag_clip], "mag_norm", &[]);
+    let mag_norm_t = b.node(
+        "Transpose",
+        &[&mag_norm],
+        "mag_norm_t",
+        &[ints("perm", &[0, 2, 1])],
+    );
+    let em_sim = b.node("MatMul", &[&mag_norm_t, &em_div_name], "em_sim", &[]);
+    let em_sm = b.node("Softmax", &[&em_sim], "em_sm", &[int("axis", -1)]);
+    let em_att = b.node("MatMul", &[&em_sm, &em_div_t_name], "em_att", &[]);
+    let em_att_t = b.node(
+        "Transpose",
+        &[&em_att],
+        "em_att_t",
+        &[ints("perm", &[0, 2, 1])],
+    );
+    let em_l2 = b.node(
+        "ReduceL2",
+        &[&em_att_t],
+        "em_l2",
+        &[ints("axes", &[1]), int("keepdims", 1)],
+    );
+    let em_unit = b.node("Div", &[&em_att_t, &em_l2], "em_unit", &[]);
+    let em_mul1 = b.node("Mul", &[&mag, &em_unit], "em_mul1", &[]);
+    let em_sum = b.node(
+        "ReduceSum",
+        &[&em_mul1, &ax1],
+        "em_sum",
+        &[int("keepdims", 1)],
+    );
+    let em_feat = b.node("Mul", &[&em_sum, &em_unit], "em_feat", &[]);
+    let sb_in = b.node(
+        "Concat",
+        &[&sr_3d, &si_3d, &em_feat],
+        "sb_in3d",
+        &[int("axis", 0)],
+    );
+
+    let mut sb_parts = Vec::with_capacity(BAND_GROUPS.len());
+    let mut f_cursor = 0i64;
+    for &(start, count, fg) in &BAND_GROUPS {
+        let f_end = f_cursor + (count * fg) as i64;
+        let cs = b.const_i64(&format!("sb_fs_{start}"), &[f_cursor]);
+        let ce = b.const_i64(&format!("sb_fe_{start}"), &[f_end]);
+        f_cursor = f_end;
+        let sl = b.node(
+            "Slice",
+            &[&sb_in, &cs, &ce, &ax1],
+            &format!("sb_slice_{start}"),
+            &[],
+        );
+        let c_in = 3 * fg;
+        if count == 1 {
+            let r = b.reshape(&sl, &format!("sb_r_{start}"), &[c_in as i64, FRAMES]);
+            let tr = b.node(
+                "Transpose",
+                &[&r],
+                &format!("sb_tr_{start}"),
+                &[ints("perm", &[1, 0])],
             );
-            let c_in = 3 * fg;
-            if count == 1 {
-                let r = b.reshape(&sl, &format!("sb_r_{start}"), &[c_in as i64, FRAMES]);
-                let tr = b.node(
-                    "Transpose",
-                    &[&r],
-                    &format!("sb_tr_{start}"),
-                    &[ints("perm", &[1, 0])],
-                );
-                let ln_w = format!("t.sep_model.subband_norm.BN.{start}.0.weight");
-                let ln_b = format!("t.sep_model.subband_norm.BN.{start}.0.bias");
-                let ln = b.node(
-                    "LayerNormalization",
-                    &[&tr, &ln_w, &ln_b],
-                    &format!("sb_ln_{start}"),
-                    &[int("axis", -1), f32_eps.clone()],
-                );
-                let w_raw =
-                    source.weight(&format!("t.sep_model.subband_norm.BN.{start}.1.weight"))?;
-                let b_raw =
-                    source.weight(&format!("t.sep_model.subband_norm.BN.{start}.1.bias"))?;
-                let w_t = transpose_2d(&w_raw, 128, c_in)?;
-                let wn = b.const_f32(&format!("sb_w_{start}"), &[c_in as i64, 128], &w_t);
-                let bn = b.const_f32(&format!("sb_b_{start}"), &[128], &b_raw);
-                let proj = b.node("Gemm", &[&ln, &wn, &bn], &format!("sb_gemm_{start}"), &[]);
-                sb_parts.push(b.reshape(&proj, &format!("sb_out_{start}"), &[1, FRAMES, 128]));
-            } else {
-                let r = b.reshape(
-                    &sl,
-                    &format!("sb_r_{start}"),
-                    &[3, count as i64, fg as i64, FRAMES],
-                );
-                let tr = b.node(
-                    "Transpose",
-                    &[&r],
-                    &format!("sb_tr_{start}"),
-                    &[ints("perm", &[1, 3, 0, 2])],
-                );
-                let flat = b.reshape(
-                    &tr,
-                    &format!("sb_flat_{start}"),
-                    &[count as i64, FRAMES, c_in as i64],
-                );
-                let ones = b.const_f32(
-                    &format!("sb_ones_{start}"),
-                    &[c_in as i64],
-                    &vec![1f32; c_in],
-                );
-                let zeros = b.const_f32(
-                    &format!("sb_zeros_{start}"),
-                    &[c_in as i64],
-                    &vec![0f32; c_in],
-                );
-                let ln = b.node(
-                    "LayerNormalization",
-                    &[&flat, &ones, &zeros],
-                    &format!("sb_ln_{start}"),
-                    &[int("axis", -1), f32_eps.clone()],
-                );
-                let mut ws = Vec::with_capacity(count * c_in * 128);
-                let mut bs = Vec::with_capacity(count * 128);
-                for i in start..start + count {
-                    let gi = source.weight(&format!("t.sep_model.subband_norm.BN.{i}.0.weight"))?;
-                    let bti = source.weight(&format!("t.sep_model.subband_norm.BN.{i}.0.bias"))?;
-                    let wi = source.weight(&format!("t.sep_model.subband_norm.BN.{i}.1.weight"))?;
-                    let bi = source.weight(&format!("t.sep_model.subband_norm.BN.{i}.1.bias"))?;
-                    let (w_eff, b_eff) = fold_ln_into_conv1x1(&gi, &bti, &wi, &bi, c_in, 128)?;
-                    ws.extend_from_slice(&w_eff);
-                    bs.extend_from_slice(&b_eff);
-                }
-                let wn = b.const_f32(
-                    &format!("sb_w_{start}"),
-                    &[count as i64, c_in as i64, 128],
-                    &ws,
-                );
-                let bn = b.const_f32(&format!("sb_b_{start}"), &[count as i64, 1, 128], &bs);
-                let mm = b.node("MatMul", &[&ln, &wn], &format!("sb_mm_{start}"), &[]);
-                sb_parts.push(b.node("Add", &[&mm, &bn], &format!("sb_badd_{start}"), &[]));
+            let ln_w = format!("t.sep_model.subband_norm.BN.{start}.0.weight");
+            let ln_b = format!("t.sep_model.subband_norm.BN.{start}.0.bias");
+            let ln = b.node(
+                "LayerNormalization",
+                &[&tr, &ln_w, &ln_b],
+                &format!("sb_ln_{start}"),
+                &[int("axis", -1), f32_eps.clone()],
+            );
+            let w_raw = source.weight(&format!("t.sep_model.subband_norm.BN.{start}.1.weight"))?;
+            let b_raw = source.weight(&format!("t.sep_model.subband_norm.BN.{start}.1.bias"))?;
+            let w_t = transpose_2d(&w_raw, 128, c_in)?;
+            let wn = b.const_f32(&format!("sb_w_{start}"), &[c_in as i64, 128], &w_t);
+            let bn = b.const_f32(&format!("sb_b_{start}"), &[128], &b_raw);
+            let proj = b.node("Gemm", &[&ln, &wn, &bn], &format!("sb_gemm_{start}"), &[]);
+            sb_parts.push(b.reshape(&proj, &format!("sb_out_{start}"), &[1, FRAMES, 128]));
+        } else {
+            let r = b.reshape(
+                &sl,
+                &format!("sb_r_{start}"),
+                &[3, count as i64, fg as i64, FRAMES],
+            );
+            let tr = b.node(
+                "Transpose",
+                &[&r],
+                &format!("sb_tr_{start}"),
+                &[ints("perm", &[1, 3, 0, 2])],
+            );
+            let flat = b.reshape(
+                &tr,
+                &format!("sb_flat_{start}"),
+                &[count as i64, FRAMES, c_in as i64],
+            );
+            let ones = b.const_f32(
+                &format!("sb_ones_{start}"),
+                &[c_in as i64],
+                &vec![1f32; c_in],
+            );
+            let zeros = b.const_f32(
+                &format!("sb_zeros_{start}"),
+                &[c_in as i64],
+                &vec![0f32; c_in],
+            );
+            let ln = b.node(
+                "LayerNormalization",
+                &[&flat, &ones, &zeros],
+                &format!("sb_ln_{start}"),
+                &[int("axis", -1), f32_eps.clone()],
+            );
+            let mut ws = Vec::with_capacity(count * c_in * 128);
+            let mut bs = Vec::with_capacity(count * 128);
+            for i in start..start + count {
+                let gi = source.weight(&format!("t.sep_model.subband_norm.BN.{i}.0.weight"))?;
+                let bti = source.weight(&format!("t.sep_model.subband_norm.BN.{i}.0.bias"))?;
+                let wi = source.weight(&format!("t.sep_model.subband_norm.BN.{i}.1.weight"))?;
+                let bi = source.weight(&format!("t.sep_model.subband_norm.BN.{i}.1.bias"))?;
+                let (w_eff, b_eff) = fold_ln_into_conv1x1(&gi, &bti, &wi, &bi, c_in, 128)?;
+                ws.extend_from_slice(&w_eff);
+                bs.extend_from_slice(&b_eff);
             }
+            let wn = b.const_f32(
+                &format!("sb_w_{start}"),
+                &[count as i64, c_in as i64, 128],
+                &ws,
+            );
+            let bn = b.const_f32(&format!("sb_b_{start}"), &[count as i64, 1, 128], &bs);
+            let mm = b.node("MatMul", &[&ln, &wn], &format!("sb_mm_{start}"), &[]);
+            sb_parts.push(b.node("Add", &[&mm, &bn], &format!("sb_badd_{start}"), &[]));
         }
-        let sb_refs: Vec<&str> = sb_parts.iter().map(String::as_str).collect();
-        let sb = b.node("Concat", &sb_refs, "sb_concat", &[int("axis", 0)]);
-        (sr_3d, si_3d, sb)
-    } else {
-        // The exported subband path also consumes the enrollment magnitude.
-        let mut em_enc = Vec::new();
-        encode_initializer_f32(&mut em_enc, "enroll_mag", mag_shape, mag_values);
-        b.inits.push(("enroll_mag".to_owned(), em_enc));
-        let sb_tr = b.node(
-            "Transpose",
-            &["/subband_norm/Concat_32_output_0"],
-            "sb_tr_orig",
-            &[ints("perm", &[0, 1, 3, 2])],
-        );
-        let sb = b.reshape(&sb_tr, "sb_concat", &[32, FRAMES, 128]);
-        (
-            "/stft/Slice_output_0".to_owned(),
-            "/stft/Slice_1_output_0".to_owned(),
-            sb,
-        )
-    };
+    }
+    let sb_refs: Vec<&str> = sb_parts.iter().map(String::as_str).collect();
+    let sb = b.node("Concat", &sb_refs, "sb_concat", &[int("axis", 0)]);
     Some((sr_3d, si_3d, sb))
 }
 
