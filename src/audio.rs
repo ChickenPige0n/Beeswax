@@ -13,11 +13,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(windows)]
+mod scheduling;
 
 #[derive(Clone, Debug)]
 pub struct Device {
@@ -219,7 +222,10 @@ pub struct Job {
 }
 impl Job {
     pub fn cancel(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = &self.handle {
+            handle.thread().unpark();
+        }
     }
     pub fn finished(&self) -> bool {
         self.handle.as_ref().is_none_or(|h| h.is_finished())
@@ -338,40 +344,108 @@ impl Drop for Job {
     }
 }
 
+#[derive(Default)]
+struct Playback {
+    primed: AtomicBool,
+    misses: AtomicUsize,
+}
+
+impl Playback {
+    fn render<T: SizedSample + FromSample<f32>>(
+        &self,
+        consumer: &mut HeapCons<f32>,
+        data: &mut [T],
+        channels: usize,
+        muted: bool,
+    ) {
+        if muted || !self.primed.load(Ordering::Acquire) {
+            data.fill(T::from_sample(0.));
+            return;
+        }
+        let mut mono = [0.; 256];
+        let mut missing = false;
+        for batch in data.chunks_mut(channels * mono.len()) {
+            let frames = batch.len() / channels;
+            let count = consumer.pop_slice(&mut mono[..frames]);
+            missing |= count < frames;
+            mono[count..frames].fill(0.);
+            for (frame, value) in batch.chunks_exact_mut(channels).zip(&mono) {
+                frame.fill(T::from_sample(value.clamp(-1., 1.)));
+            }
+        }
+        if missing {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn fill_reserve(producer: &mut HeapProd<f32>, target: usize) {
+    let mut remaining = target.saturating_sub(producer.occupied_len());
+    let silence = [0.; 512];
+    while remaining > 0 {
+        let count = remaining.min(silence.len());
+        producer.push_slice(&silence[..count]);
+        remaining -= count;
+    }
+}
+
+#[derive(Default)]
+struct ClockDrift {
+    filtered_error: f64,
+    integral: f64,
+}
+
+impl ClockDrift {
+    // Sample the queue immediately before each 40 ms block is written.
+    // Error is in seconds. Smooth callback jitter over roughly two seconds.
+    fn ratio(&mut self, queued: usize, target: usize, rate: u32) -> f64 {
+        let error = (target as f64 - queued as f64) / f64::from(rate);
+        self.filtered_error += 0.02 * (error - self.filtered_error);
+        self.integral = (self.integral + 0.0001 * self.filtered_error).clamp(-0.0025, 0.0025);
+        1. + (0.1 * self.filtered_error + self.integral).clamp(-0.0025, 0.0025)
+    }
+}
+
 fn input_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     mut producer: HeapProd<f32>,
-    overruns: Arc<std::sync::atomic::AtomicUsize>,
+    overruns: Arc<AtomicUsize>,
     fault: Arc<AtomicBool>,
+    parked: Arc<AtomicBool>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let channels = config.channels as usize;
-    let err = fault.clone();
+    let worker = thread::current();
     Ok(device.build_input_stream(
         config,
         move |data: &[T], _| {
             let mut lost = 0usize;
-            for frame in data.chunks_exact(channels) {
-                let mono =
-                    frame.iter().map(|x| f32::from_sample(*x)).sum::<f32>() / channels as f32;
-                if !mono.is_finite() {
-                    continue;
+            let mut mono = [0.; 256];
+            for batch in data.chunks(channels * mono.len()) {
+                let mut count = 0;
+                for frame in batch.chunks_exact(channels) {
+                    let sample =
+                        frame.iter().map(|x| f32::from_sample(*x)).sum::<f32>() / channels as f32;
+                    if sample.is_finite() {
+                        mono[count] = sample;
+                        count += 1;
+                    }
                 }
-                if producer.try_push(mono).is_err() {
-                    // Never kill the stream for a full queue; count it and keep going.
-                    lost += 1;
-                }
+                lost += count - producer.push_slice(&mono[..count]);
+            }
+            if parked.swap(false, Ordering::AcqRel) {
+                worker.unpark();
             }
             if lost > 0 {
                 overruns.fetch_add(lost, Ordering::Relaxed);
             }
         },
         move |_| {
-            err.store(true, Ordering::Relaxed);
+            fault.store(true, Ordering::Relaxed);
         },
         None,
     )?)
@@ -382,7 +456,7 @@ fn output_stream<T>(
     mut consumer: HeapCons<f32>,
     stop: Arc<AtomicBool>,
     fault: Arc<AtomicBool>,
-    misses: Arc<std::sync::atomic::AtomicUsize>,
+    playback: Arc<Playback>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -391,22 +465,7 @@ where
     Ok(device.build_output_stream(
         config,
         move |data: &mut [T], _| {
-            let muted = stop.load(Ordering::Relaxed);
-            let mut missing = false;
-            for frame in data.chunks_exact_mut(channels) {
-                let value = if muted {
-                    0.
-                } else {
-                    consumer.try_pop().unwrap_or_else(|| {
-                        missing = true;
-                        0.
-                    })
-                };
-                frame.fill(T::from_sample(value.clamp(-1., 1.)));
-            }
-            if missing {
-                misses.fetch_add(1, Ordering::Relaxed);
-            }
+            playback.render(&mut consumer, data, channels, stop.load(Ordering::Relaxed));
         },
         move |_| {
             fault.store(true, Ordering::Relaxed);
@@ -437,23 +496,44 @@ fn build_input(
     format: cpal::SampleFormat,
     config: &cpal::StreamConfig,
     capacity: usize,
-    overruns: &Arc<std::sync::atomic::AtomicUsize>,
+    overruns: &Arc<AtomicUsize>,
     fault: &Arc<AtomicBool>,
+    parked: &Arc<AtomicBool>,
 ) -> Result<(cpal::Stream, HeapCons<f32>)> {
     let (producer, consumer) = HeapRb::<f32>::new(capacity).split();
     let stream = match format {
-        cpal::SampleFormat::F32 => {
-            input_stream::<f32>(device, config, producer, overruns.clone(), fault.clone())?
-        }
-        cpal::SampleFormat::I16 => {
-            input_stream::<i16>(device, config, producer, overruns.clone(), fault.clone())?
-        }
-        cpal::SampleFormat::I32 => {
-            input_stream::<i32>(device, config, producer, overruns.clone(), fault.clone())?
-        }
-        cpal::SampleFormat::U16 => {
-            input_stream::<u16>(device, config, producer, overruns.clone(), fault.clone())?
-        }
+        cpal::SampleFormat::F32 => input_stream::<f32>(
+            device,
+            config,
+            producer,
+            overruns.clone(),
+            fault.clone(),
+            parked.clone(),
+        )?,
+        cpal::SampleFormat::I16 => input_stream::<i16>(
+            device,
+            config,
+            producer,
+            overruns.clone(),
+            fault.clone(),
+            parked.clone(),
+        )?,
+        cpal::SampleFormat::I32 => input_stream::<i32>(
+            device,
+            config,
+            producer,
+            overruns.clone(),
+            fault.clone(),
+            parked.clone(),
+        )?,
+        cpal::SampleFormat::U16 => input_stream::<u16>(
+            device,
+            config,
+            producer,
+            overruns.clone(),
+            fault.clone(),
+            parked.clone(),
+        )?,
         other => bail!(
             "{}",
             match language() {
@@ -472,21 +552,21 @@ fn build_output(
     capacity: usize,
     stop: Arc<AtomicBool>,
     fault: Arc<AtomicBool>,
-    misses: Arc<std::sync::atomic::AtomicUsize>,
+    playback: Arc<Playback>,
 ) -> Result<(cpal::Stream, HeapProd<f32>)> {
     let (producer, consumer) = HeapRb::<f32>::new(capacity).split();
     let stream = match format {
         cpal::SampleFormat::F32 => {
-            output_stream::<f32>(device, config, consumer, stop, fault, misses)?
+            output_stream::<f32>(device, config, consumer, stop, fault, playback)?
         }
         cpal::SampleFormat::I16 => {
-            output_stream::<i16>(device, config, consumer, stop, fault, misses)?
+            output_stream::<i16>(device, config, consumer, stop, fault, playback)?
         }
         cpal::SampleFormat::I32 => {
-            output_stream::<i32>(device, config, consumer, stop, fault, misses)?
+            output_stream::<i32>(device, config, consumer, stop, fault, playback)?
         }
         cpal::SampleFormat::U16 => {
-            output_stream::<u16>(device, config, consumer, stop, fault, misses)?
+            output_stream::<u16>(device, config, consumer, stop, fault, playback)?
         }
         other => bail!(
             "{}",
@@ -564,9 +644,10 @@ fn run_stream(
         .with_context(|| tr("Cannot open the selected microphone", "无法打开所选麦克风"))?;
     let rate = supported.sample_rate();
     let fault = Arc::new(AtomicBool::new(false));
-    let overruns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let overruns = Arc::new(AtomicUsize::new(0));
     // Ask for the shortest capture period the driver reports, and keep the host default
     // if the device refuses it.
+    let parked = Arc::new(AtomicBool::new(false));
     let mut input_config = low_latency_config(&supported);
     let input_format = supported.sample_format();
     let (input_stream, mut consumer) = match build_input(
@@ -576,6 +657,7 @@ fn run_stream(
         rate as usize * 3,
         &overruns,
         &fault,
+        &parked,
     ) {
         Ok(pair) => pair,
         Err(_) => {
@@ -587,6 +669,7 @@ fn run_stream(
                 rate as usize * 3,
                 &overruns,
                 &fault,
+                &parked,
             )?
         }
     };
@@ -604,7 +687,7 @@ fn run_stream(
     let mut output_device_ms = 0f32;
     // Start with the configured output reserve (40 or 60 ms). Underruns raise it.
     let mut reserve_ms = options.reserve_ms.clamp(40, 160);
-    let misses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let playback = Arc::new(Playback::default());
     if !recording {
         let output_id =
             output.with_context(|| tr("Choose an output device.", "请选择输出设备。"))?;
@@ -624,10 +707,10 @@ fn run_stream(
             &device,
             out_format,
             &config,
-            out_rate as usize / 4,
+            out_rate as usize,
             stop.clone(),
             fault.clone(),
-            misses.clone(),
+            playback.clone(),
         ) {
             Ok(pair) => pair,
             Err(_) => {
@@ -636,20 +719,20 @@ fn run_stream(
                     &device,
                     out_format,
                     &config,
-                    out_rate as usize / 4,
+                    out_rate as usize,
                     stop.clone(),
                     fault.clone(),
-                    misses.clone(),
+                    playback.clone(),
                 )?
             }
         };
         let pre_roll = out_rate as usize * reserve_ms as usize / 1000;
-        producer.push_slice(&vec![0.; pre_roll]);
+        fill_reserve(&mut producer, pre_roll);
         output_device_ms = buffer_ms(&config, out_rate);
         output_rate = out_rate;
         output_stream_handle = Some(stream);
         output_producer = Some(producer);
-        output_resampler = Some(Resampler::new(RATE as u32, out_rate));
+        output_resampler = Some(dsp::SincResampler::new(RATE as u32, out_rate));
     }
     let mut resampler = Resampler::new(rate, RATE as u32);
     let mut high_pass = dsp::HighPass::new(RATE as f32, 70.);
@@ -660,6 +743,8 @@ fn run_stream(
     let mut output = Vec::with_capacity(output_rate as usize / 20);
     let mut captured = Vec::new();
     let mut buf = vec![0.; 4096];
+    #[cfg(windows)]
+    let _priority = scheduling::AudioPriority::enter();
     input_stream.play()?;
     if let Some(stream) = &output_stream_handle {
         stream.play()?;
@@ -685,6 +770,10 @@ fn run_stream(
     let mut dropped = 0usize;
     let mut failures = 0u32;
     let mut last_misses = 0usize;
+    let mut drift = ClockDrift::default();
+    let meter_interval = Duration::from_millis(40);
+    let mut last_meter = Instant::now() - meter_interval;
+    let mut peak = 0f32;
     while !stop.load(Ordering::Relaxed) {
         ensure!(
             !fault.load(Ordering::Relaxed),
@@ -719,22 +808,33 @@ fn run_stream(
                     "连续 5 秒未收到麦克风音频数据。"
                 )
             );
-            thread::sleep(Duration::from_millis(2));
+            // Pair both exchanges so a capture racing the empty check either
+            // becomes visible here or leaves an unpark token for this worker.
+            parked.swap(true, Ordering::AcqRel);
+            if consumer.is_empty() && !stop.load(Ordering::Acquire) {
+                thread::park_timeout(Duration::from_millis(50));
+            }
+            parked.store(false, Ordering::Release);
             continue;
         }
         last_input = Instant::now();
         resampler.push_into(&buf[..n], &mut mono);
         high_pass.process(&mut mono);
-        if !mono.is_empty() {
+        peak = peak.max(dsp::rms(&mono));
+        if last_meter.elapsed() >= meter_interval {
             let mut s = state.lock().unwrap();
-            s.level = dsp::rms(&mono).max(s.level * 0.93);
+            s.level = peak.max(s.level * 0.85);
+            if recording && !monitor {
+                s.progress = (captured.len() + mono.len()) as f32 / (6 * RATE) as f32;
+            }
+            peak = 0.;
+            last_meter = Instant::now();
         }
         if monitor {
             continue;
         }
         if recording {
             captured.extend_from_slice(&mono);
-            state.lock().unwrap().progress = captured.len() as f32 / (6 * RATE) as f32;
             if captured.len() >= 6 * RATE {
                 let sample = dsp::enrollment(&captured)?;
                 state.lock().unwrap().enrollment = Some(sample);
@@ -797,28 +897,25 @@ fn run_stream(
                 pending.copy_within(CHUNK.., 0);
                 pending.truncate(remaining);
                 let duration = start.elapsed().as_secs_f32() * 1000.;
-                output_resampler
-                    .as_mut()
-                    .unwrap()
-                    .push_into(&filtered, &mut output);
                 let producer = output_producer.as_mut().unwrap();
-                let pushed = producer.push_slice(&output);
-                let short = pushed < output.len();
-                if short {
-                    dropped += output.len() - pushed;
-                }
-                let misses_now = misses.load(Ordering::Relaxed);
-                if misses_now > last_misses {
+                let misses_now = playback.misses.load(Ordering::Relaxed);
+                if misses_now != last_misses {
+                    reserve_ms = (reserve_ms + 20).min(160);
+                    fill_reserve(producer, output_rate as usize * reserve_ms as usize / 1000);
+                    drift = ClockDrift::default();
                     last_misses = misses_now;
-                    // Playback ran dry: add slack so the next blocks keep the cable fed.
-                    if reserve_ms < 160 {
-                        let extra = output_rate as usize * 20 / 1000;
-                        if producer.vacant_len() >= extra {
-                            producer.push_slice(&vec![0.; extra]);
-                            reserve_ms += 20;
-                        }
-                    }
                 }
+                let target = output_rate as usize * reserve_ms as usize / 1000;
+                let ratio = drift.ratio(producer.occupied_len(), target, output_rate);
+                let resampler = output_resampler.as_mut().unwrap();
+                resampler.set_rate_ratio(ratio);
+                resampler.push_into(&filtered, &mut output);
+                let pushed = producer.push_slice(&output);
+                if pushed > 0 {
+                    playback.primed.store(true, Ordering::Release);
+                }
+                let short = pushed < output.len();
+                dropped += output.len() - pushed;
                 let out_rms = if skipped { 0. } else { dsp::rms(&filtered) };
                 let mut s = state.lock().unwrap();
                 if !skipped {
@@ -829,8 +926,8 @@ fn run_stream(
                 s.buffer_ms = reserve_ms as f32 + output_device_ms;
                 s.underruns = misses_now;
                 s.dropped = dropped + overruns.load(Ordering::Relaxed);
-                let engine = s.engine.clone();
                 if duration > 40. {
+                    let engine = &s.engine;
                     s.message = match language() {
                         Language::En => format!(
                             "{engine} inference needs {duration:.0} ms per 40 ms of audio. Filtering continues, but audio is dropped to stay in time."
@@ -899,20 +996,21 @@ fn play_preview(
     let (mut p, c) = HeapRb::new(audio.len() + 1).split();
     p.push_slice(&audio);
     let fault = Arc::new(AtomicBool::new(false));
-    let misses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let playback = Arc::new(Playback::default());
+    playback.primed.store(true, Ordering::Release);
     let config = cfg.config();
     let stream = match cfg.sample_format() {
         cpal::SampleFormat::F32 => {
-            output_stream::<f32>(&device, &config, c, stop.clone(), fault.clone(), misses)?
+            output_stream::<f32>(&device, &config, c, stop.clone(), fault.clone(), playback)?
         }
         cpal::SampleFormat::I16 => {
-            output_stream::<i16>(&device, &config, c, stop.clone(), fault.clone(), misses)?
+            output_stream::<i16>(&device, &config, c, stop.clone(), fault.clone(), playback)?
         }
         cpal::SampleFormat::I32 => {
-            output_stream::<i32>(&device, &config, c, stop.clone(), fault.clone(), misses)?
+            output_stream::<i32>(&device, &config, c, stop.clone(), fault.clone(), playback)?
         }
         cpal::SampleFormat::U16 => {
-            output_stream::<u16>(&device, &config, c, stop.clone(), fault.clone(), misses)?
+            output_stream::<u16>(&device, &config, c, stop.clone(), fault.clone(), playback)?
         }
         other => bail!(
             "{}",
@@ -940,6 +1038,46 @@ fn play_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn playback_waits_for_audio_and_counts_real_underruns() {
+        let (mut producer, mut consumer) = HeapRb::new(4096).split();
+        let playback = Playback::default();
+        let mut output = [1f32; 1024];
+        fill_reserve(&mut producer, 700);
+        playback.render(&mut consumer, &mut output, 2, false);
+        assert_eq!(output, [0.; 1024]);
+        assert_eq!(consumer.occupied_len(), 700);
+        producer.push_slice(&[0.25; 100]);
+        playback.primed.store(true, Ordering::Release);
+        playback.render(&mut consumer, &mut output, 2, false);
+        assert_eq!(playback.misses.load(Ordering::Relaxed), 0);
+        playback.render(&mut consumer, &mut output, 2, false);
+        assert_eq!(&output[376..576], &[0.25; 200]);
+        assert!(output[576..].iter().all(|x| *x == 0.));
+        assert_eq!(playback.misses.load(Ordering::Relaxed), 1);
+        fill_reserve(&mut producer, 2560);
+        fill_reserve(&mut producer, 2560);
+        assert_eq!(consumer.occupied_len(), 2560);
+    }
+
+    #[test]
+    fn playback_reserve_tracks_both_directions_of_clock_drift() {
+        let rate = 48000;
+        let block = 1920.;
+        let target = 2880;
+        let mut queued = target as f64;
+        let mut drift = ClockDrift::default();
+        for hardware_ratio in [1.0018, 0.9982] {
+            for _ in 0..15000 {
+                let ratio = drift.ratio(queued.round() as usize, target, rate);
+                assert!((0.9975..=1.0025).contains(&ratio));
+                queued += block * (ratio - hardware_ratio);
+                assert!(queued > 0. && queued + block < f64::from(rate));
+            }
+            assert!((queued - target as f64).abs() < 5.);
+        }
+    }
+
     #[test]
     fn localized_access_denied_has_actionable_guidance() {
         crate::i18n::set_language(Language::En);

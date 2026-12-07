@@ -160,11 +160,6 @@ impl Beeswax {
                 if view
                     .update(cx, |this, cx| {
                         let mut changed = false;
-                        let bytes = model_download::total_installed_bytes(&this.model_dir);
-                        if bytes != this.installed_bytes {
-                            this.installed_bytes = bytes;
-                            changed = true;
-                        }
                         if this.job.as_ref().is_some_and(Job::finished) {
                             this.job.take();
                             let sample = this.status.lock().unwrap().enrollment.take();
@@ -185,6 +180,10 @@ impl Beeswax {
                             changed = true;
                         }
                         let current = PollSnapshot::capture(this);
+                        if current.model_files() != last_snapshot.model_files() {
+                            this.installed_bytes =
+                                model_download::total_installed_bytes(&this.model_dir);
+                        }
                         if changed || current != last_snapshot {
                             last_snapshot = current;
                             cx.notify();
@@ -227,6 +226,9 @@ impl Beeswax {
 
     pub(super) fn open_page(&mut self, page: Page) {
         if self.page != page {
+            if page == Page::Settings {
+                self.installed_bytes = model_download::total_installed_bytes(&self.model_dir);
+            }
             self.page = page;
             self.page_epoch = self.page_epoch.wrapping_add(1);
         }
@@ -724,6 +726,15 @@ struct PollSnapshot {
 }
 
 impl PollSnapshot {
+    fn model_files(&self) -> (bool, bool, bool, bool) {
+        (
+            self.model_ready,
+            self.model_active,
+            self.fp32_ready,
+            self.fp32_active,
+        )
+    }
+
     fn capture(app: &Beeswax) -> Self {
         let s = app.status.lock().unwrap();
         let m = app.model_setup.lock().unwrap();

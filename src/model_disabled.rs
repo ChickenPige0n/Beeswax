@@ -40,6 +40,9 @@ impl Extractor {
     pub fn reset(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
+    pub fn warmup(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     pub fn engine(&self) -> crate::Backend {
         crate::Backend::Cpu
     }

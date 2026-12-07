@@ -51,7 +51,7 @@ impl Beeswax {
         } else if busy && state.gated {
             (pick(lang, "Gated", "静音门控"), PillTone::Active, false)
         } else if busy {
-            (pick(lang, "Filtering", "过滤中"), PillTone::Active, true)
+            (pick(lang, "Filtering", "过滤中"), PillTone::Active, false)
         } else if self.voice.is_some() {
             (pick(lang, "Ready", "已就绪"), PillTone::Ready, false)
         } else {

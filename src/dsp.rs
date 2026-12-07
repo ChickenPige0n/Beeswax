@@ -6,24 +6,48 @@ const RESAMPLER_TAPS: usize = 64;
 const RESAMPLER_PHASES: usize = 4096;
 
 /// Streaming windowed-sinc resampling. Retains phase and filter history across callbacks.
-pub struct Resampler {
-    samples: Vec<f32>,
-    position: f64,
-    step: f64,
-    identity: bool,
-    coefficients: Vec<f32>,
+pub enum Resampler {
+    Passthrough,
+    Sinc(SincResampler),
 }
+
 impl Resampler {
     pub fn new(input: u32, output: u32) -> Self {
         if input == output {
-            return Self {
-                samples: Vec::new(),
-                position: 0.,
-                step: 1.,
-                identity: true,
-                coefficients: Vec::new(),
-            };
+            Self::Passthrough
+        } else {
+            Self::Sinc(SincResampler::new(input, output))
         }
+    }
+
+    pub fn push_into(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        match self {
+            Self::Passthrough => {
+                out.clear();
+                out.extend_from_slice(input);
+            }
+            Self::Sinc(sinc) => sinc.push_into(input, out),
+        }
+    }
+
+    pub fn push(&mut self, input: &[f32]) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.push_into(input, &mut out);
+        out
+    }
+}
+
+/// Polyphase filter with a continuous phase across output clock adjustments.
+pub struct SincResampler {
+    samples: Vec<f32>,
+    position: f64,
+    base_step: f64,
+    step: f64,
+    coefficients: Vec<f32>,
+}
+
+impl SincResampler {
+    pub fn new(input: u32, output: u32) -> Self {
         let cutoff = (output as f64 / input as f64).min(1.) * 0.94;
         let mut coefficients = Vec::with_capacity(RESAMPLER_PHASES * RESAMPLER_TAPS);
         for phase in 0..RESAMPLER_PHASES {
@@ -47,21 +71,16 @@ impl Resampler {
             samples: vec![0.; 32],
             position: 32.,
             step: input as f64 / output as f64,
-            identity: false,
+            base_step: input as f64 / output as f64,
             coefficients,
         }
     }
-    pub fn push(&mut self, input: &[f32]) -> Vec<f32> {
-        let mut out = Vec::new();
-        self.push_into(input, &mut out);
-        out
+    pub fn set_rate_ratio(&mut self, ratio: f64) {
+        self.step = self.base_step / ratio.clamp(0.9975, 1.0025);
     }
+
     pub fn push_into(&mut self, input: &[f32], out: &mut Vec<f32>) {
         out.clear();
-        if self.identity {
-            out.extend_from_slice(input);
-            return;
-        }
         self.samples.extend_from_slice(input);
         let needed = (input.len() as f64 / self.step).ceil() as usize;
         if out.capacity() < needed {
@@ -74,19 +93,18 @@ impl Resampler {
             let weights = &self.coefficients[phase * RESAMPLER_TAPS..(phase + 1) * RESAMPLER_TAPS];
             let start = (center - 31) as usize;
             let window = &samples[start..start + RESAMPLER_TAPS];
-            let mut sum0 = 0f32;
-            let mut sum1 = 0f32;
-            let mut sum2 = 0f32;
-            let mut sum3 = 0f32;
-            let (s_chunks, _) = window.as_chunks::<4>();
-            let (w_chunks, _) = weights.as_chunks::<4>();
-            for (s, w) in s_chunks.iter().zip(w_chunks) {
-                sum0 += s[0] * w[0];
-                sum1 += s[1] * w[1];
-                sum2 += s[2] * w[2];
-                sum3 += s[3] * w[3];
+            let mut sums = [0f32; 8];
+            for (s, w) in window
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(weights.as_chunks::<8>().0)
+            {
+                for lane in 0..8 {
+                    sums[lane] += s[lane] * w[lane];
+                }
             }
-            out.push((sum0 + sum1) + (sum2 + sum3));
+            out.push(sums.into_iter().sum());
             self.position += self.step;
         }
         let remove = (self.position.floor() as usize).saturating_sub(32);
@@ -321,6 +339,25 @@ mod tests {
         assert!(whole.iter().zip(split).all(|(a, b)| (a - b).abs() < 1e-5));
         assert!((whole.len() as i32 - 16000).abs() < 32);
     }
+    #[test]
+    fn output_clock_adjustments_preserve_history_and_limit_rate() {
+        for rate in [16000, 48000] {
+            let mut resampler = SincResampler::new(16000, rate);
+            let mut out = Vec::new();
+            resampler.push_into(&[0.5; CHUNK], &mut out);
+            for (ratio, expected) in [(1.05, 1.0025), (0.98, 0.9975), (1., 1.)] {
+                resampler.set_rate_ratio(ratio);
+                let mut count = 0;
+                for _ in 0..25 {
+                    resampler.push_into(&[0.5; CHUNK], &mut out);
+                    assert!(out.iter().all(|v| (v - 0.5).abs() < 1e-5));
+                    count += out.len();
+                }
+                assert!((count as f64 - f64::from(rate) * expected).abs() <= 1.);
+            }
+        }
+    }
+
     #[test]
     fn identity_resampling_preserves_samples_without_delay() {
         let input: Vec<_> = (0..640).map(|i| (i as f32 * 0.13).sin()).collect();

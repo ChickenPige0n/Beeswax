@@ -1,17 +1,18 @@
 [package]
 name = "beeswax"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Local target-speaker virtual microphone for Windows"
 license = "MIT"
 
 [features]
 default = ["cuda"]
-inference = ["dep:ort"]
+inference = ["dep:ort", "dep:libloading"]
 cuda = ["inference", "ort/cuda"]
 
 [dependencies]
 anyhow = "1"
+libloading = { version = "0.8", optional = true }
 gpui = { package = "gpui-fast", version = "=0.1.2", default-features = false, features = ["font-kit", "windows-manifest-provided-by-host"] }
 gpui_platform = { package = "gpui-fast-platform", version = "=0.1.2", default-features = false }
 cpal = "=0.17.3"
@@ -21,6 +22,9 @@ serde_json = "1"
 semver = "1"
 sha2 = "0.10"
 ort = { version = "=2.0.0-rc.10", optional = true, default-features = false, features = ["std", "load-dynamic"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 
 [build-dependencies]
 embed-resource = "3.0"

@@ -15,6 +15,7 @@ use ort::{
 use std::path::Path;
 
 mod graph;
+mod replay;
 
 const BLOCK_FRAMES: usize = 5;
 const BLOCK_WAV_LEN: usize = (BLOCK_FRAMES - 1) * HOP + FFT;
@@ -139,6 +140,7 @@ fn apply_backend(
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     mut builder: ort::session::builder::SessionBuilder,
     backend: Backend,
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] cuda_graph: bool,
 ) -> Result<ort::session::builder::SessionBuilder> {
     match backend {
         Backend::Cpu => {}
@@ -148,11 +150,13 @@ fn apply_backend(
                 use ort::execution_providers::CUDAExecutionProvider;
                 use ort::execution_providers::cuda::CuDNNConvAlgorithmSearch;
                 // Heuristic search avoids benchmarking every convolution shape at start-up,
-                // and TF32 keeps fp32 matmuls on the tensor cores.
+                // TF32 keeps fp32 matmuls on the tensor cores, and CUDA Graphs collapse
+                // per-chunk WDDM kernel launch overhead into a single GPU replay.
                 builder = builder.with_execution_providers([CUDAExecutionProvider::default()
                     .with_conv_algorithm_search(CuDNNConvAlgorithmSearch::Heuristic)
                     .with_prefer_nhwc(std::env::var("BEESWAX_CUDA_NHWC").as_deref() != Ok("0"))
                     .with_tf32(true)
+                    .with_cuda_graph(cuda_graph)
                     .build()
                     .error_on_failure()])?;
             }
@@ -175,13 +179,14 @@ fn open_session(path: &Path, backend: Backend, intra_threads: usize) -> Result<S
     let builder = Session::builder()?
         .with_intra_threads(intra_threads)?
         .with_inter_threads(1)?;
-    let builder = apply_backend(builder, backend)?;
+    let builder = apply_backend(builder, backend, false)?;
     builder
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .commit_from_file(path)
         .with_context(|| model_load_context(path))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_chunk_session(
     bytes: &[u8],
     path: &Path,
@@ -190,6 +195,7 @@ fn open_chunk_session(
     specialized: bool,
     mag_frames: i64,
     ctx_frames: i64,
+    cuda_graph: bool,
 ) -> Result<Session> {
     let mut builder = Session::builder()?
         .with_intra_threads(intra_threads)?
@@ -200,7 +206,7 @@ fn open_chunk_session(
             .with_dimension_override("Fe", mag_frames)?
             .with_dimension_override("Fc", ctx_frames)?;
     }
-    let builder = apply_backend(builder, backend)?;
+    let builder = apply_backend(builder, backend, cuda_graph)?;
     builder
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .commit_from_memory(bytes)
@@ -292,6 +298,11 @@ pub fn installed_models(folder: &Path) -> Vec<&'static str> {
     list
 }
 
+struct SpecializedChunk {
+    bytes: Vec<u8>,
+    replay: bool,
+}
+
 /// Bake the enrollment embeddings (`enroll_mag` and `context`) directly into the
 /// ONNX `GraphProto` as constant initializers and remove them from `graph.input`.
 ///
@@ -308,18 +319,35 @@ fn specialize_chunk_onnx(
     mag_values: &[f32],
     ctx_shape: &[i64],
     ctx_values: &[f32],
-) -> Option<Vec<u8>> {
-    // Batch the pinned export's independent branches before ORT folds constant
-    // enrollment projections and packed weights. Unknown models keep their graph.
-    let batched = graph::batch_chunk(
+) -> Option<SpecializedChunk> {
+    let batching = graph::Batching {
+        attention: std::env::var("BEESWAX_BATCH_ATTENTION").as_deref() != Ok("0"),
+        masks: (std::env::var("BEESWAX_BATCH_MASKS").as_deref() != Ok("0")).then_some(backend),
+    };
+    if let Some(full) = graph::specialize_pinned(
         model_bytes,
-        graph::Batching {
-            attention: std::env::var("BEESWAX_BATCH_ATTENTION").as_deref() != Ok("0"),
-            masks: (std::env::var("BEESWAX_BATCH_MASKS").as_deref() != Ok("0")).then_some(backend),
-        },
-    );
+        backend,
+        batching,
+        mag_shape,
+        mag_values,
+        ctx_shape,
+        ctx_values,
+    ) {
+        return Some(SpecializedChunk {
+            bytes: full,
+            replay: backend == Backend::Cuda
+                && std::env::var("BEESWAX_CUDA_GRAPH").as_deref() != Ok("0"),
+        });
+    }
+    // Partial diagnostic toggles or custom exports fall back to the modular path.
+    let batched = graph::batch_chunk(model_bytes, batching);
     let model_bytes = batched.as_deref().unwrap_or(model_bytes);
-    embed_enrollment_onnx(model_bytes, mag_shape, mag_values, ctx_shape, ctx_values)
+    embed_enrollment_onnx(model_bytes, mag_shape, mag_values, ctx_shape, ctx_values).map(|bytes| {
+        SpecializedChunk {
+            bytes,
+            replay: false,
+        }
+    })
 }
 
 fn embed_enrollment_onnx(
@@ -528,6 +556,8 @@ pub struct Extractor {
     // Alternate output banks: a run must never overwrite its own h/c inputs.
     // CUDA state stays in VRAM; only the small audio frame output returns to CPU.
     run_options: [RunOptions<HasSelectedOutputs>; 2],
+    replay_io: Option<Box<replay::Replay>>,
+    graph_mode: [i8; 2],
     next_output: usize,
     zero_state: Tensor<f32>,
     h: Option<Tensor<f32>>,
@@ -591,99 +621,72 @@ impl Extractor {
         let mag_frames = *mag_shape.get(2).unwrap_or(&376);
         let ctx_frames = *ctx_shape.get(2).unwrap_or(&298);
 
-        // The GPU keeps fewer threads busy; the CPU uses most of the cores.
-        let chunk_threads = if backend == Backend::Cuda { 2 } else { threads };
-        let (model, model_name) = chunk_model(folder, backend, precision);
-        let raw_bytes = std::fs::read(&model).with_context(|| model_load_context(&model))?;
-        let specialized_bytes = specialize_chunk_onnx(
-            &raw_bytes,
-            backend,
-            &mag_shape,
-            &mag_values,
-            &ctx_shape,
-            &ctx_values,
-        );
-        let specialized = specialized_bytes.is_some();
-        let model_bytes = specialized_bytes.as_deref().unwrap_or(&raw_bytes);
-
-        let requested = open_chunk_session(
-            model_bytes,
-            &model,
-            backend,
-            chunk_threads,
-            specialized,
-            mag_frames,
-            ctx_frames,
-        )
-        .and_then(|session| {
-            Self::finish(
-                session,
-                backend,
-                model_name,
-                None,
-                specialized,
+        let load = |engine, note| -> Result<Self> {
+            let (path, label) = chunk_model(folder, engine, precision);
+            let raw = std::fs::read(&path).with_context(|| model_load_context(&path))?;
+            let graph = specialize_chunk_onnx(
+                &raw,
+                engine,
                 &mag_shape,
                 &mag_values,
                 &ctx_shape,
                 &ctx_values,
-            )
-        });
-        match requested {
-            Ok(extractor) => Ok(extractor),
-            Err(error) if backend == Backend::Cuda => {
-                let (cpu_model, cpu_name) = chunk_model(folder, Backend::Cpu, precision);
-                // Rebuild for CPU even if it selected the same model: the
-                // grouped CPU mask projection differs from the CUDA layout.
-                let cpu_raw =
-                    std::fs::read(&cpu_model).with_context(|| model_load_context(&cpu_model))?;
-                let cpu_spec = specialize_chunk_onnx(
-                    &cpu_raw,
-                    Backend::Cpu,
+            );
+            let bytes = graph.as_ref().map_or(raw.as_slice(), |g| &g.bytes);
+            let specialized = graph.is_some();
+            let open = |replay| -> Result<Self> {
+                let session = open_chunk_session(
+                    bytes,
+                    &path,
+                    engine,
+                    if engine == Backend::Cuda { 2 } else { threads },
+                    specialized,
+                    mag_frames,
+                    ctx_frames,
+                    replay,
+                )?;
+                let mut extractor = Self::finish(
+                    session,
+                    engine,
+                    label,
+                    replay,
+                    specialized,
                     &mag_shape,
                     &mag_values,
                     &ctx_shape,
                     &ctx_values,
-                );
-                let cpu_specialized = cpu_spec.is_some();
-                let cpu_bytes = cpu_spec.as_deref().unwrap_or(&cpu_raw);
-                let session = open_chunk_session(
-                    cpu_bytes,
-                    &cpu_model,
-                    Backend::Cpu,
-                    threads,
-                    cpu_specialized,
-                    mag_frames,
-                    ctx_frames,
-                )
-                .with_context(|| {
+                )?;
+                extractor.warmup()?;
+                Ok(extractor)
+            };
+            let mut extractor = if label == "fp32" && graph.as_ref().is_some_and(|g| g.replay) {
+                // Drivers and available VRAM determine whether both captures can be retained.
+                open(true).or_else(|_| open(false))?
+            } else {
+                open(false)?
+            };
+            extractor.note = note;
+            Ok(extractor)
+        };
+        match load(backend, None) {
+            Err(error) if backend == Backend::Cuda => {
+                let reason = first_line(&error);
+                let note = match crate::i18n::language() {
+                    crate::i18n::Language::En => {
+                        format!("CUDA could not start ({reason}). Filtering with the CPU instead.")
+                    }
+                    crate::i18n::Language::ZhCn => {
+                        format!("CUDA 无法启动（{reason}），已自动切换为 CPU 过滤。")
+                    }
+                };
+                load(Backend::Cpu, Some(note)).with_context(|| {
                     crate::i18n::tr(
                         "The CPU fallback could not load the voice model",
                         "CPU 回退模式无法加载语音模型",
                     )
-                })?;
-                let reason = first_line(&error);
-                Self::finish(
-                    session,
-                    Backend::Cpu,
-                    cpu_name,
-                    Some(match crate::i18n::language() {
-                        crate::i18n::Language::En => {
-                            format!(
-                                "CUDA could not start ({reason}). Filtering with the CPU instead."
-                            )
-                        }
-                        crate::i18n::Language::ZhCn => {
-                            format!("CUDA 无法启动（{reason}），已自动切换为 CPU 过滤。")
-                        }
-                    }),
-                    cpu_specialized,
-                    &mag_shape,
-                    &mag_values,
-                    &ctx_shape,
-                    &ctx_values,
-                )
+                })
             }
-            Err(error) => Err(error),
+            result => result,
         }
     }
 
@@ -692,7 +695,7 @@ impl Extractor {
         session: Session,
         engine: Backend,
         model_name: &'static str,
-        note: Option<String>,
+        cuda_graph: bool,
         specialized: bool,
         mag_shape: &[i64],
         mag_values: &[f32],
@@ -721,12 +724,22 @@ impl Extractor {
         } else {
             Allocator::default()
         };
+        let frames_allocator = if cuda_graph {
+            &state_allocator
+        } else {
+            &allocator
+        };
+        let replay_io = if cuda_graph {
+            Some(Box::new(replay::Replay::new(&state_allocator)?))
+        } else {
+            None
+        };
         let make_options = || -> Result<RunOptions<HasSelectedOutputs>> {
             Ok(RunOptions::new()?.with_outputs(
                 OutputSelector::default()
                     .preallocate(
                         "frames",
-                        Tensor::<f32>::new(&allocator, [1usize, BLOCK_FRAMES, FFT])?,
+                        Tensor::<f32>::new(frames_allocator, [1usize, BLOCK_FRAMES, FFT])?,
                     )
                     .preallocate("h_out", Tensor::<f32>::new(&state_allocator, STATE_SHAPE)?)
                     .preallocate("c_out", Tensor::<f32>::new(&state_allocator, STATE_SHAPE)?),
@@ -745,11 +758,13 @@ impl Extractor {
             session,
             engine,
             model_name,
-            note,
+            note: None,
             specialized,
             mag,
             context,
             run_options,
+            replay_io,
+            graph_mode: [-2, -2],
             next_output: 0,
             zero_state: Tensor::from_array((STATE_SHAPE, vec![0f32; STATE_LEN]))?,
             h: None,
@@ -782,6 +797,17 @@ impl Extractor {
         self.skip = 256;
         self.ola = OverlapAdd::new();
         Ok(())
+    }
+
+    /// Run silent blocks through the session and clear streaming state so
+    /// ORT memory arenas, cuDNN heuristics, CUDA Graphs (both ping-pong banks),
+    /// and worker threads are hot before live audio callbacks begin.
+    pub fn warmup(&mut self) -> Result<()> {
+        let mut scratch = Vec::with_capacity(crate::dsp::CHUNK * 4);
+        let blocks = if self.replay_io.is_some() { 3 } else { 1 };
+        let silence = vec![0f32; BLOCK_WAV_LEN - 256 + (blocks - 1) * crate::dsp::CHUNK];
+        self.push_into(&silence, &mut scratch)?;
+        self.reset()
     }
 
     /// The backend that is actually running, which may differ from the request.
@@ -821,17 +847,39 @@ impl Extractor {
         while self.pending.len() >= FFT {
             let count = (1 + (self.pending.len() - FFT) / HOP).min(BLOCK_FRAMES);
             let len = (count - 1) * HOP + FFT;
-            let wav_slice = if len == BLOCK_WAV_LEN {
-                &self.pending[..BLOCK_WAV_LEN]
+            let samples = if len == BLOCK_WAV_LEN {
+                &self.pending[..len]
             } else {
                 self.tail[..len].copy_from_slice(&self.pending[..len]);
                 self.tail[len..].fill(0.);
-                &self.tail[..]
+                &self.tail
             };
-            let wav = TensorRef::from_array_view(([1usize, BLOCK_WAV_LEN], wav_slice))?;
+            let wav = TensorRef::from_array_view(([1usize, BLOCK_WAV_LEN], samples))?;
             let h = self.h.as_ref().unwrap_or(&self.zero_state);
             let c = self.c.as_ref().unwrap_or(&self.zero_state);
-            let mut out = if self.specialized {
+            if self.replay_io.is_some() {
+                let desired = if self.h.is_some() && count == BLOCK_FRAMES {
+                    self.next_output as i8
+                } else {
+                    -1
+                };
+                if self.graph_mode[self.next_output] != desired {
+                    let id = match desired {
+                        0 => "0",
+                        1 => "1",
+                        _ => "-1",
+                    };
+                    self.run_options[self.next_output].add_config_entry("gpu_graph_id", id)?;
+                    self.graph_mode[self.next_output] = desired;
+                }
+            }
+            let mut out = if let Some(replay) = &mut self.replay_io {
+                replay.upload(samples)?;
+                self.session.run_with_options(
+                    ort::inputs!["wav" => &replay.wav, "h" => h, "c" => c],
+                    &self.run_options[self.next_output],
+                )?
+            } else if self.specialized {
                 self.session.run_with_options(
                     ort::inputs!["wav" => wav, "h" => h, "c" => c],
                     &self.run_options[self.next_output],
@@ -850,7 +898,12 @@ impl Extractor {
                     &self.run_options[self.next_output],
                 )?
             };
-            let (_, all_frames) = out["frames"].try_extract_tensor::<f32>()?;
+            let frames = out["frames"].downcast_ref::<TensorValueType<f32>>()?;
+            let all_frames = if let Some(replay) = &mut self.replay_io {
+                replay.download(&frames)?
+            } else {
+                frames.try_extract_tensor::<f32>()?.1
+            };
             ensure!(
                 all_frames.len() == BLOCK_FRAMES * FFT
                     && all_frames[..count * FFT].iter().all(|x| x.is_finite()),
@@ -927,7 +980,8 @@ mod tests {
             &[1, 2, 2],
             &[2.0; 4],
         )
-        .expect("valid VoxLock graph should specialize");
+        .expect("valid VoxLock graph should specialize")
+        .bytes;
 
         let mut top = ProtoIter::new(&spec, 0, spec.len());
         let mut inputs = Vec::new();
@@ -995,21 +1049,15 @@ mod tests {
         };
         let (path, label) = chunk_model(&folder, backend, Precision::Auto);
         let raw = std::fs::read(&path)?;
-        let batched = graph::batch_chunk(
-            &raw,
-            graph::Batching {
-                attention: true,
-                masks: Some(backend),
-            },
-        )
-        .expect("expected the pinned model");
-        let make = |bytes: &[u8]| -> Result<Extractor> {
-            let bytes = embed_enrollment_onnx(bytes, ms, mv, cs, cv).unwrap();
-            let session = open_chunk_session(&bytes, &path, backend, 2, true, ms[2], cs[2])?;
-            Extractor::finish(session, backend, label, None, true, ms, mv, cs, cv)
+        let specialized = specialize_chunk_onnx(&raw, backend, ms, mv, cs, cv)
+            .expect("expected the pinned model");
+        let make = |bytes: &[u8], replay| -> Result<Extractor> {
+            let session = open_chunk_session(bytes, &path, backend, 2, true, ms[2], cs[2], replay)?;
+            Extractor::finish(session, backend, label, replay, true, ms, mv, cs, cv)
         };
-        let mut original = make(&raw)?;
-        let mut optimized = make(&batched)?;
+        let orig_bytes = embed_enrollment_onnx(&raw, ms, mv, cs, cv).unwrap();
+        let mut original = make(&orig_bytes, false)?;
+        let mut optimized = make(&specialized.bytes, specialized.replay)?;
         let mut error = 0f64;
         let mut signal = 0f64;
         let mut count = 0;
