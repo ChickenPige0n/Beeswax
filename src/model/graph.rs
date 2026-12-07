@@ -1036,8 +1036,10 @@ fn parse_tensor_f32(payload: &[u8]) -> Option<Vec<f32>> {
                 }
                 floats.extend(
                     slice
-                        .chunks_exact(4)
-                        .map(|c| f32::from_le_bytes(c.try_into().unwrap())),
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c)),
                 );
             }
             (4, WireSpan::Other) if field.end - field.start >= 4 => {
@@ -1053,8 +1055,10 @@ fn parse_tensor_f32(payload: &[u8]) -> Option<Vec<f32>> {
         }
         return Some(
             slice
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect(),
         );
     }
