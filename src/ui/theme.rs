@@ -137,8 +137,8 @@ pub enum ButtonTone {
 pub fn app_icon() -> gpui::Img {
     static ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
         Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../../assets/icon.png").to_vec(),
+            ImageFormat::Webp,
+            include_bytes!("../../assets/icon.webp").to_vec(),
         ))
     });
     img(ICON.clone())

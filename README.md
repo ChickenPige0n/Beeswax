@@ -1,70 +1,57 @@
-# Beeswax
+<div align="center">
+  <img src="assets/icon.webp" width="84" alt="Beeswax icon" />
+  <h1>Beeswax</h1>
+  <p>
+    <strong>Keep only <em>your</em> voice on calls and recordings</strong><br />
+    Offline virtual microphone for Windows — removes other people's voices, not just background noise.
+  </p>
+  <p>
+    <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> ·
+    <a href="https://github.com/ChickenPige0n/Beeswax/releases/latest">Download</a>
+  </p>
+  <img src="assets/screenshot.webp" width="820" alt="Beeswax UI" />
+</div>
+
+## Why would you need this?
+
+Standard noise filters only separate speech from non-speech noise (like fans or typing) — so roommates, coworkers, and TV dialogue still come through. Beeswax learns **your** voice from a quick 6-second sample and extracts only you from the room mix.
+
+| Sound in your room | Standard noise filter | Beeswax |
+| :--- | :---: | :---: |
+| Fans, typing, traffic | Removed | Removed |
+| Roommates & nearby chatter | Leaks through | Removed |
+| TV, videos & speaker dialogue | Leaks through | Removed |
+| Your voice | Kept | Kept |
+
+- **100% offline & private**: Your voice sample and mic audio never leave your PC.
+- **Ready out of the box**: Unzip and run `beeswax.exe` — no extra setup or accounts.
+- **Bilingual UI**: Switch between English and Simplified Chinese (`中文`) in one click.
+
+## How It Works
 
 <p align="center">
-  <img src="assets/icon.png" width="88" alt="Beeswax icon" />
+  <img src="assets/pipeline.webp" width="820" alt="How Beeswax isolates your voice from mixed room audio" />
 </p>
-
-<p align="center">
-  <strong>Local target-speaker virtual microphone for Windows</strong><br/>
-  Keep only <em>your</em> voice on calls and recordings — 100% offline, with no cloud uploads.
-</p>
-
-<p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
-</p>
-
-<p align="center">
-  <img src="assets/screenshot.png" width="820" alt="Beeswax English UI" />
-</p>
-
----
-
-## What It Does
-
-Beeswax listens to your physical microphone, isolates **your enrolled voice** in real time, and sends the clean audio to a virtual microphone (such as **VB-CABLE**) or directly to your headphones.
-
-- **Isolates your voice**: Suppresses background chatter, roommates, TV audio, and room noise.
-- **100% private & offline**: Runs locally on your PC. Your voice profile and microphone audio never leave your machine.
-- **Ready out of the box**: Release downloads include ONNX Runtime and the voice models — just unzip and run `beeswax.exe`.
-- **Bilingual UI**: Built-in **English** and **Simplified Chinese (`中文`)** interface with one-click switching.
-
----
 
 ## Quick Start
 
-1. **Install VB-CABLE (optional, for call apps)**  
-   Download and install [VB-CABLE](https://vb-audio.com/Cable/) if you want to use Beeswax as a microphone inside Discord, Zoom, Teams, Tencent Meeting, OBS, or games. *(Skip this if you only want to listen through headphones.)*
+1. **Install [VB-CABLE](https://vb-audio.com/Cable/)** *(optional — skip if listening only on headphones)*.
+2. **Download & launch**: Extract `beeswax-windows-x64.zip` from [Releases](https://github.com/ChickenPige0n/Beeswax/releases/latest) and open `beeswax.exe`.
+3. **Record your voice**: In **Target Voice**, click **Record Voice** and speak alone for 6 seconds (Beeswax auto-keeps the clearest 3 seconds). Click **Play** to check it.
+4. **Pick devices**: Set **Physical Mic** to your microphone and **Virtual Output** to **`CABLE Input (VB-Audio Virtual Cable)`** (or headphones). Use **Test Mic** to verify levels.
+5. **Start filtering**: Click **Start Filtering**, then choose **`CABLE Output (VB-Audio Virtual Cable)`** as your microphone in Discord, Zoom, Teams, Tencent Meeting, OBS, or games.
 
-2. **Download & Launch**  
-   Download `beeswax-windows-x64.zip` from [Releases](https://github.com/ChickenPige0n/Beeswax/releases/latest), extract the folder anywhere, and open **`beeswax.exe`**.
+## Troubleshooting
 
-3. **Record Your Voice (6 seconds)**  
-   In the **Target Voice** pod, click **Record Voice** and speak naturally by yourself for 6 seconds. Beeswax automatically keeps the clearest 3-second clip. Click **Play** to preview it.
+| Issue | Fix |
+| --- | --- |
+| Mic meter not moving (`0x80070005`) | Open **Settings → Mic Privacy ↗** and enable *Microphone access* and *Let desktop apps access your microphone*. |
+| Echo or feedback | Use headphones when monitoring directly (never speakers), and turn off Windows *"Listen to this device"*. |
+| Voice sounds over-processed | Re-record at normal call distance, and turn off Windows microphone *Audio Enhancements*. |
 
-4. **Choose Audio Devices**  
-   In the bottom audio routing strip, pick your **Physical Mic** on the left and **`CABLE Input (VB-Audio Virtual Cable)`** under **Virtual Output** (or choose headphones to monitor directly). Click **Test Mic** to verify your input level.
+## Technical Details & Credits
 
-5. **Start Filtering**  
-   Click **Start Filtering**, then set your microphone in Discord, Zoom, Teams, or OBS to **`CABLE Output (VB-Audio Virtual Cable)`**.
+- Architecture, optional NVIDIA CUDA setup, CLI flags, and building from source: **[AGENTS.md](AGENTS.md)**
+- Performance benchmarks: **[docs/inference-performance.md](docs/inference-performance.md)**
 
----
-
-## Tips & Troubleshooting
-
-- **Microphone meter is not moving**: Click **Test Mic**. If Windows denies access (`0x80070005`), open **Settings** and click **Mic Privacy ↗**, then make sure both *Microphone access* and *Let desktop apps access your microphone* are enabled.
-- **Echo or feedback**: Only select headphones (never open speakers) when monitoring directly, and keep Windows *"Listen to this device"* turned off.
-- **Best sound quality**: Speak at your normal call distance when recording your profile, and disable built-in Windows microphone "Audio Enhancements" if your voice sounds over-processed.
-
----
-
-## Building from Source & Technical Details
-
-Architecture, DSP/ONNX pipeline details, optional NVIDIA CUDA setup, CLI flags, and build instructions are documented in **[AGENTS.md](AGENTS.md)**.
-
----
-
-## License & Credits
-
-Beeswax is released under the [MIT License](LICENSE).
-
-Built with [gpui-fast](https://github.com/longbridge/gpui-fast) (Apache-2.0), [ort](https://github.com/pykeio/ort) & [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT), and the [VoxLock](https://huggingface.co/arbazsiddiqui/voxlock) target-speaker separation models (Apache-2.0). [VB-CABLE](https://vb-audio.com/Cable/) is a separate product by VB-Audio.
+Released under the [MIT License](LICENSE). Built with [gpui-fast](https://github.com/longbridge/gpui-fast) (Apache-2.0), [ort](https://github.com/pykeio/ort) & [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT), and [VoxLock](https://huggingface.co/arbazsiddiqui/voxlock) (Apache-2.0). [VB-CABLE](https://vb-audio.com/Cable/) is a separate product by VB-Audio.
