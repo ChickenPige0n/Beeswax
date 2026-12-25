@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon.webp" width="84" alt="Beeswax icon" />
+  <img src="assets/icon.png" width="84" alt="Beeswax icon" />
   <h1>Beeswax</h1>
   <p>
     <strong>Keep only <em>your</em> voice on calls and recordings</strong><br />
@@ -9,7 +9,7 @@
     <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> ·
     <a href="https://github.com/ChickenPige0n/Beeswax/releases/latest">Download</a>
   </p>
-  <img src="assets/screenshot.webp" width="820" alt="Beeswax UI" />
+  <img src="assets/screenshot.png" width="820" alt="Beeswax UI" />
 </div>
 
 ## Why would you need this?
@@ -30,7 +30,7 @@ Standard noise filters only separate speech from non-speech noise (like fans or 
 ## How It Works
 
 <p align="center">
-  <img src="assets/pipeline.webp" width="820" alt="How Beeswax isolates your voice from mixed room audio" />
+  <img src="assets/pipeline.png" width="820" alt="How Beeswax isolates your voice from mixed room audio" />
 </p>
 
 ## Quick Start

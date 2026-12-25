@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon.webp" width="84" alt="Beeswax 图标" />
+  <img src="assets/icon.png" width="84" alt="Beeswax 图标" />
   <h1>Beeswax</h1>
   <p>
     <strong>通话与录音，只保留<em>你的</em>声音</strong><br />
@@ -9,7 +9,7 @@
     <a href="README.md">English</a> · <strong>简体中文</strong> ·
     <a href="https://github.com/ChickenPige0n/Beeswax/releases/latest">下载</a>
   </p>
-  <img src="assets/screenshot-zh.webp" width="820" alt="Beeswax 中文界面" />
+  <img src="assets/screenshot-zh.png" width="820" alt="Beeswax 中文界面" />
 </div>
 
 ## 你为什么需要这个？
@@ -30,7 +30,7 @@
 ## 功能示意
 
 <p align="center">
-  <img src="assets/pipeline-zh.webp" width="820" alt="Beeswax 从混合输入中提取目标人声的示意图" />
+  <img src="assets/pipeline-zh.png" width="820" alt="Beeswax 从混合输入中提取目标人声的示意图" />
 </p>
 
 ## 快速开始
